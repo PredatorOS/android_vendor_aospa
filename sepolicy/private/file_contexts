@@ -14,3 +14,6 @@
 # Bootloader minidumps, read by the flight recorder (UFS phones; vendors label the eMMC path)
 /dev/block/by-name/rawdump      u:object_r:penguin_rawdump_block_device:s0
 /dev/block/platform/soc/[^/]+\.ufshc/by-name/rawdump  u:object_r:penguin_rawdump_block_device:s0
+
+# TrickyStore
+/data/system/tricky_store(/.*)?         u:object_r:trickystore_data_file:s0

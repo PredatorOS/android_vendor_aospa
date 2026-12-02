@@ -51,3 +51,8 @@ get_prop(system_server, penguin_flightlog_prop)
 
 # Let system server set vbmeta prop
 set_prop(system_server, bootloader_prop)
+
+# TrickyStore
+type_transition system_server system_data_file:dir trickystore_data_file "tricky_store";
+allow system_server trickystore_data_file:dir create_dir_perms;
+allow system_server trickystore_data_file:file create_file_perms;

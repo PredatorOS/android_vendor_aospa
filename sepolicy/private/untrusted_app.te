@@ -1,0 +1,3 @@
+# TrickyStore - AndroidKeyStoreSpi runs in app context
+allow untrusted_app_all trickystore_data_file:dir { open read search getattr watch };
+allow untrusted_app_all trickystore_data_file:file { open read getattr };

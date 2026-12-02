@@ -16,3 +16,7 @@ get_prop(system_app, custom_version_prop)
 # Obscura
 allow system_app obscura_service:service_manager find;
 allow system_app optimization_service:service_manager find;
+
+# TrickyStore
+allow system_app trickystore_data_file:dir { create open read write add_name remove_name search getattr };
+allow system_app trickystore_data_file:file { create open read write getattr setattr unlink };
