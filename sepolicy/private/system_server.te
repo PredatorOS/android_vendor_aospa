@@ -49,8 +49,6 @@ add_service(system_server, optimization_service);
 # Penguin flight recorder: unexpected restart notification
 get_prop(system_server, penguin_flightlog_prop)
 
-# Let system server set vbmeta prop
-set_prop(system_server, bootloader_prop)
 
 # TrickyStore
 type_transition system_server system_data_file:dir trickystore_data_file "tricky_store";
