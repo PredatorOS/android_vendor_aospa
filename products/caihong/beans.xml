@@ -23,6 +23,6 @@
   <project path="prebuilts/kernel-build-tools" name="kernel/prebuilts/build-tools" clone-depth="1" remote="aosp" revision="main-kernel-2025" />
   <remove-project name="AOSPA/android_hardware_qcom_display" />
   <project path="hardware/qcom/display" name="caihong-clo/hardware_qcom_display" remote="github-ssh" revision="17" />
-  <remove-project name="Project-PenguinOS/vendor_qcom_opensource_commonsys-intf_display" />
+  <remove-project name="PredatorOS/vendor_qcom_opensource_commonsys-intf_display" />
   <project path="vendor/qcom/opensource/commonsys-intf/display" name="caihong-clo/vendor_qcom_opensource_commonsys-intf_display" remote="github-ssh" revision="17" />
 </manifest>

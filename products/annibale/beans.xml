@@ -10,7 +10,7 @@
   <project path="device/qcom/kernelscripts" name="AOSPA/android_kernel_build" remote="aospa" />
 
   <!-- PenguinOS lineage compat shims (libtinyxml2-v36, libaudioutils_shim, libprocessgroup_shim, etc.) -->
-  <project path="hardware/lineage/compat" name="Project-PenguinOS/hardware_lineage_compat" remote="penguin" revision="celerity" />
+  <project path="hardware/lineage/compat" name="PredatorOS/hardware_lineage_compat" remote="predator" revision="celerity" />
 
   <!-- LineageOS QTI vibrator HAL with qti_vibrator effect_lib & use_effect_stream support -->
   <project path="vendor/qcom/opensource/vibrator" name="LineageOS/android_vendor_qcom_opensource_vibrator" remote="github" revision="lineage-24.0" />

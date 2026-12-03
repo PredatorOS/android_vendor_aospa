@@ -19,7 +19,7 @@
   <remove-project name="AOSPA/android_kernel_build" />
   <project path="prebuilts/kernel-build-tools" name="kernel/prebuilts/build-tools" clone-depth="1" remote="aosp" revision="main-kernel-2025" />
   <remove-project name="AOSPA/android_hardware_lineage_compat" />
-  <project path="hardware/lineage/compat" name="Project-PenguinOS/hardware_lineage_compat" remote="penguin" revision="celerity" />
+  <project path="hardware/lineage/compat" name="PredatorOS/hardware_lineage_compat" remote="predator" revision="celerity" />
   <remove-project name="AOSPA/android_vendor_qcom_opensource_data-ipa-cfg-mgr" />
   <project path="vendor/qcom/opensource/data-ipa-cfg-mgr" name="Project-PenguinOS/vendor_qcom_opensource_data-ipa-cfg-mgr" remote="penguin" revision="celerity" />
   <!-- Rust ports: dodge opts in to the celerity-rs branches -->
