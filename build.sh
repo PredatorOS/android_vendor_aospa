@@ -180,7 +180,7 @@ fi
 TIME_START=$(date +%s.%N)
 
 # Friendly logging to tell the user everything is working fine is always nice
-echo -e "${CLR_BLD_GRN}Building AOSPA $AOSPA_DISPLAY_VERSION for $DEVICE${CLR_RST}"
+echo -e "${CLR_BLD_GRN}Building PredatorOS 1.0 ($AOSPA_DISPLAY_VERSION) for $DEVICE${CLR_RST}"
 echo -e "${CLR_GRN}Start time: $(date)${CLR_RST}"
 echo -e ""
 
@@ -205,7 +205,7 @@ echo -e "${CLR_CYA}Build flavor: ${AOSPA_BUILD_FLAVOR}${CLR_RST}"
 # Assigned rather than defaulted with :=, whose own closing brace would end at the first one
 # in the URL and leave it truncated.
 if [ -z "$AOSPA_OTA_URL" ]; then
-    AOSPA_OTA_URL='https://sourceforge.net/projects/penguinos/files/{device}/{version}/{filename}/download'
+    AOSPA_OTA_URL='https://github.com/PredatorOS/OTA/releases/download/{version}/{filename}'
 fi
 TARGET_KERNEL_OUT="$DIR_ROOT/$(get_build_var KERNEL_PREBUILT_DIR)"
 TARGET_KERNEL_VERSION="$(get_build_var TARGET_KERNEL_VERSION)"

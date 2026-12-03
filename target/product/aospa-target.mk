@@ -27,9 +27,9 @@ PRODUCT_SOURCE_ROOT_DIRS += -prebuilts/misc/protobuf_vendorcompat \
     -platform_testing/tests/automotive/display_safety \
     -device/generic/trusty/microdroid
 
-# PenguinOS Setup Wizard (overrides the AOSP Provision stub)
+# PredatorOS Setup Wizard (overrides the AOSP Provision stub)
 PRODUCT_PACKAGES += \
-    PenguinSetupWizard
+    PredatorSetupWizard
 
 ifeq ($(TARGET_USES_BLUR), true)
 # ro.custom.blur.enable is what BlurController and BlurUtils fall back to when
@@ -41,8 +41,9 @@ PRODUCT_PRODUCT_PROPERTIES += \
     ro.surface_flinger.supports_background_blur=1
 endif
 
-# AOSPA Version.
+# PredatorOS / AOSPA Version & Branding.
 $(call inherit-product, vendor/aospa/target/product/version.mk)
+$(call inherit-product, vendor/aospa/target/product/predator.mk)
 
 # AOSPA private configuration - optional.
 $(call inherit-product-if-exists, vendor/aospa-priv/target/product/aospa-priv-target.mk)
@@ -112,21 +113,21 @@ endif
 PRODUCT_PACKAGES += \
     curl
 
-# Penguin Laboratory
+# PredatorWings customization hub
 PRODUCT_PACKAGES += \
-    PenguinLaboratory
+    PredatorWings
 
-# Flight recorder for bug reports, switched on from Laboratory
+# Flight recorder for bug reports, switched on from PredatorWings
 PRODUCT_PACKAGES += \
     penguin_flightlog
 
-# SystemUI with PenguinOS's features
+# SystemUI with PredatorOS's features
 PRODUCT_PACKAGES += \
-    PenguinSystemUI
+    PredatorSystemUI
 
 # DeX: the touchpad for a connected screen's desktop
 PRODUCT_PACKAGES += \
-    PenguinDex
+    PredatorDex
 
 # Dex2oat
 PRODUCT_SYSTEM_EXT_PROPERTIES += \
@@ -141,7 +142,7 @@ endif
 PRODUCT_DEXPREOPT_SPEED_APPS += \
     GameSpace \
     Launcher3QuickStep \
-    PenguinSystemUI
+    PredatorSystemUI
 
 PRODUCT_PROPERTY_OVERRIDES += \
     dalvik.vm.launchercompilerfilter=speed \

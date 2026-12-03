@@ -5,3 +5,6 @@ allow priv_app lmo_freeform_service:service_manager find;
 allow priv_app trickystore_data_file:dir { open read search getattr watch };
 allow priv_app trickystore_data_file:file { open read getattr };
 
+# PredatorWings reads ro.predator.* and ro.aospa.* for the About PredatorOS page
+get_prop(priv_app, custom_version_prop)
+

@@ -12,10 +12,8 @@
 #     AOSPA_BUILD_VARIANT
 #
 
-# This is the global AOSPA version flavor that determines the focal point
-# behind our releases. This is bundled alongside $(AOSPA_MINOR_VERSION)
-# and only changes per major Android releases.
-AOSPA_MAJOR_VERSION := celerity
+# This is the global release codename bundled alongside $(AOSPA_MINOR_VERSION).
+AOSPA_MAJOR_VERSION := apex
 
 # The version code is the upgradable portion during the cycle of
 # every major Android release. Each version code upgrade indicates
@@ -49,7 +47,7 @@ endif
 # Build Date
 BUILD_DATE := $(shell date -u +%Y%m%d)
 
-# AOSPA Version
+# PredatorOS / AOSPA Display Version
 AOSPA_DISPLAY_VERSION := $(shell V1=$(AOSPA_MAJOR_VERSION); echo -n $${V1^})
 
 ifeq ($(filter stable,$(AOSPA_BUILD_VARIANT)),)
@@ -60,7 +58,7 @@ endif
 
 # Package basename. The device is appended by the build script, which is where it is known:
 # this is inherited during product config, before the device has been resolved.
-AOSPA_VERSION := PenguinOS-$(AOSPA_MAJOR_VERSION)-$(BUILD_DATE)
+AOSPA_VERSION := PredatorOS-1.0-$(AOSPA_MAJOR_VERSION)-$(BUILD_DATE)
 
 # Remove unwanted characters for zip naming
 AOSPA_VERSION := $(shell echo -n $(AOSPA_VERSION) | tr -d '[:space:]')
