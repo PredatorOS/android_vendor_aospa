@@ -313,6 +313,7 @@ elif [ "${KEY_MAPPINGS}" ]; then
         fi
         ota_from_target_files -k $KEY_MAPPINGS/releasekey \
             --block --incremental_from $DELTA_TARGET_FILES \
+            --full_ota_partitions=boot,init_boot,recovery,vbmeta \
             $AOSPA_VERSION-$DEVICE-signed-target_files.zip \
             $AOSPA_VERSION-$DEVICE-delta.zip
         checkExit
@@ -350,6 +351,7 @@ elif [ "$FLAG_IMG_ZIP" = 'y' ] || [ -n "$DELTA_TARGET_FILES" ] || \
         fi
         echo -e "${CLR_BLD_BLU}Generating delta install package${CLR_RST}"
         ota_from_target_files --block --incremental_from "$DELTA_TARGET_FILES" \
+            --full_ota_partitions=boot,init_boot,recovery,vbmeta \
             "$TARGET_FILES" \
             "$AOSPA_VERSION-$DEVICE-delta.zip"
         checkExit
