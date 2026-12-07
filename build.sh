@@ -247,6 +247,24 @@ if [ -d "$DIR_ROOT/kernel_platform/" ] && (
     eval "${EXTRA_KERNEL_FLAGS}" ANDROID_KERNEL_OUT="${TARGET_KERNEL_OUT}" KERNEL_VARIANT="${TARGET_KERNEL_VARIANT:-gki}" ./kernel_platform/build/android/prepare_vendor.sh
 fi
 
+# Detect inline signing (vendor/aospa-priv/keys/keys.mk). When active, APKs and APEXes
+# are already signed during compilation; skip sign_target_files_apks if -s points to the
+# same inline keys dir (whose APEX keys use LineageOS *.certificate.override naming).
+INLINE_SIGNING=n
+if [ -f "$DIR_ROOT/vendor/aospa-priv/keys/releasekey.pk8" ] && \
+   [ -f "$DIR_ROOT/vendor/aospa-priv/keys/platform.pk8" ] && \
+   [ -f "$DIR_ROOT/vendor/aospa-priv/keys/Android.bp" ]; then
+    INLINE_SIGNING=y
+fi
+
+if [ -n "${KEY_MAPPINGS}" ]; then
+    KEY_MAPPINGS="${KEY_MAPPINGS%/}"
+    if [ "$INLINE_SIGNING" = 'y' ] && [ -f "$KEY_MAPPINGS/keys.mk" ] && [ ! -f "$KEY_MAPPINGS/com.android.art.pk8" ]; then
+        echo -e "${CLR_CYA}Inline signing active via $KEY_MAPPINGS/keys.mk — skipping sign_target_files_apks${CLR_RST}"
+        KEY_MAPPINGS=""
+    fi
+fi
+
 # Build a specific module(s)
 if [ "${MODULES}" ]; then
     m ${MODULES[@]} "$CMD"
@@ -307,25 +325,43 @@ elif [ "${KEY_MAPPINGS}" ]; then
             $AOSPA_VERSION-$DEVICE-image.zip
         checkExit
     fi
-# Build rom package
-elif [ "$FLAG_IMG_ZIP" = 'y' ]; then
+# Build target-files-package for imgzip, delta OTA, or inline-signed public releases
+elif [ "$FLAG_IMG_ZIP" = 'y' ] || [ -n "$DELTA_TARGET_FILES" ] || \
+     { [ "$INLINE_SIGNING" = 'y' ] && [[ "${AOSPA_BUILD_VARIANT}" =~ ^(beta|official|stable)$ ]]; }; then
     m otatools target-files-package "$CMD"
 
     checkExit
 
+    TARGET_FILES="$OUT"/obj/PACKAGING/target_files_intermediates/aospa_$DEVICE-target_files.zip
+    cp -f "$TARGET_FILES" "$AOSPA_VERSION-$DEVICE-target_files.zip"
+
     echo -e "${CLR_BLD_BLU}Generating install package${CLR_RST}"
-    ota_from_target_files \
-        "$OUT"/obj/PACKAGING/target_files_intermediates/aospa_$DEVICE-target_files.zip \
-        $AOSPA_VERSION-$DEVICE.zip
+    ota_from_target_files --block \
+        "$TARGET_FILES" \
+        "$AOSPA_VERSION-$DEVICE.zip"
 
     checkExit
 
-    echo -e "${CLR_BLD_BLU}Generating fastboot package${CLR_RST}"
-    img_from_target_files \
-        "$OUT"/obj/PACKAGING/target_files_intermediates/aospa_$DEVICE-target_files.zip \
-        $AOSPA_VERSION-$DEVICE-image.zip
+    if [ "$DELTA_TARGET_FILES" ]; then
+        # die if base target doesn't exist
+        if [ ! -f "$DELTA_TARGET_FILES" ]; then
+                echo -e "${CLR_BLD_RED}Delta error: base target files don't exist ($DELTA_TARGET_FILES)${CLR_RST}"
+                exit 1
+        fi
+        echo -e "${CLR_BLD_BLU}Generating delta install package${CLR_RST}"
+        ota_from_target_files --block --incremental_from "$DELTA_TARGET_FILES" \
+            "$TARGET_FILES" \
+            "$AOSPA_VERSION-$DEVICE-delta.zip"
+        checkExit
+    fi
 
-    checkExit
+    if [ "$FLAG_IMG_ZIP" = 'y' ]; then
+        echo -e "${CLR_BLD_BLU}Generating fastboot package${CLR_RST}"
+        img_from_target_files \
+            "$TARGET_FILES" \
+            "$AOSPA_VERSION-$DEVICE-image.zip"
+        checkExit
+    fi
 
 else
     m otapackage "$CMD"
