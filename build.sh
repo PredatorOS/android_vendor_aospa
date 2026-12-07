@@ -188,7 +188,7 @@ echo -e ""
 echo -e "${CLR_BLD_BLU}Lunching $DEVICE${CLR_RST} ${CLR_CYA}(Including dependencies sync)${CLR_RST}"
 echo -e ""
 lunch "aospa_$DEVICE-$BUILD_TYPE"
-AOSPA_VERSION="$(get_build_var AOSPA_VERSION)"
+AOSPA_VERSION="$(get_build_var AOSPA_VERSION)-$(date -u +%H%M)"
 AOSPA_BUILD_VARIANT="$(get_build_var AOSPA_BUILD_VARIANT)"
 
 # Tag GMS packages so they can't be mistaken for vanilla ones. Taken from what the product
