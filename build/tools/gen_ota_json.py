@@ -54,7 +54,11 @@ def main():
     parser.add_argument(
         "--url",
         required=True,
-        help="Download URL. {filename}, {device} and {version} are substituted.",
+        help="Download URL for the full package. {filename}, {device} and {version} are substituted.",
+    )
+    parser.add_argument(
+        "--delta-url",
+        help="Optional separate download URL template for incremental packages (defaults to --url).",
     )
     parser.add_argument("--device", help="Defaults to the package's own device")
     parser.add_argument("--version", help="Defaults to the package's own version")
@@ -78,10 +82,11 @@ def main():
     if not device:
         raise SystemExit("No device in the package metadata; pass --device")
 
-    # PredatorOS-<version>-<codename>-<date>[-gms]-<device>.zip
+    # PredatorOS-<version>-<codename>-<date>[-HHMM][-gms]-<device>.zip
     parts = filename.removesuffix(".zip").split("-")
     version = args.version or (parts[1] if len(parts) > 3 else "")
     build_type = args.build_type
+    delta_url = args.delta_url or args.url
 
     entry = {
         "datetime": int(meta["post-timestamp"]),
@@ -96,20 +101,23 @@ def main():
     if meta.get("pre-build-incremental"):
         raise SystemExit(f"{args.ota_zip} is an incremental package; pass the full one first")
 
-    files = [
-        {
-            "filename": filename,
-            # The updater drops any build whose sdk level is below the device's, and an
-            # absent one reads as zero, so this is not optional.
-            "os_sdk_level": int(meta.get("post-sdk-level", 0)),
-            # Byte ranges into the package, which is what lets the updater stream the
-            # install rather than download the whole zip first.
-            "ota_property_files": meta.get("ota-property-files", "").strip(),
-            "sha256": entry["id"],
-            "size": entry["size"],
-            "url": entry["url"],
-        }
-    ]
+    full_patch = meta.get("post-security-patch-level", "").strip()
+    full_file = {
+        "filename": filename,
+        # The updater drops any build whose sdk level is below the device's, and an
+        # absent one reads as zero, so this is not optional.
+        "os_sdk_level": int(meta.get("post-sdk-level", 0)),
+        # Byte ranges into the package, which is what lets the updater stream the
+        # install rather than download the whole zip first.
+        "ota_property_files": meta.get("ota-property-files", "").strip(),
+        "sha256": entry["id"],
+        "size": entry["size"],
+        "url": entry["url"],
+    }
+    if full_patch:
+        full_file["os_patch_level"] = full_patch
+
+    files = [full_file]
 
     for incremental_zip in args.incremental_zips:
         incremental_meta = read_metadata(incremental_zip)
@@ -122,21 +130,23 @@ def main():
                 f"but the full package is {meta.get('post-build')}"
             )
         incremental_name = os.path.basename(incremental_zip)
-        files.append(
-            {
-                "filename": incremental_name,
-                # The updater picks this file only when it equals the device's own
-                # ro.build.version.incremental.
-                "incremental_from": source,
-                "os_sdk_level": int(incremental_meta.get("post-sdk-level", 0)),
-                "ota_property_files": incremental_meta.get("ota-property-files", "").strip(),
-                "sha256": sha256_of(incremental_zip),
-                "size": os.path.getsize(incremental_zip),
-                "url": args.url.format(
-                    filename=incremental_name, device=device, version=version
-                ),
-            }
-        )
+        incremental_patch = incremental_meta.get("post-security-patch-level", "").strip()
+        incremental_file = {
+            "filename": incremental_name,
+            # The updater picks this file only when it equals the device's own
+            # ro.build.version.incremental.
+            "incremental_from": source,
+            "os_sdk_level": int(incremental_meta.get("post-sdk-level", 0)),
+            "ota_property_files": incremental_meta.get("ota-property-files", "").strip(),
+            "sha256": sha256_of(incremental_zip),
+            "size": os.path.getsize(incremental_zip),
+            "url": delta_url.format(
+                filename=incremental_name, device=device, version=version
+            ),
+        }
+        if incremental_patch:
+            incremental_file["os_patch_level"] = incremental_patch
+        files.append(incremental_file)
 
     update = {
         "datetime": entry["datetime"],
@@ -155,6 +165,8 @@ def main():
     print(f"  version {version}")
     print(f"  type    {build_type}")
     print(f"  sdk     {update['files'][0]['os_sdk_level']}")
+    if full_patch:
+        print(f"  patch   {full_patch}")
     print(f"  size    {entry['size']}")
     if not update["files"][0]["ota_property_files"]:
         print("  note    no ota-property-files; the updater will not stream this one")
