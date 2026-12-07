@@ -205,7 +205,10 @@ echo -e "${CLR_CYA}Build flavor: ${AOSPA_BUILD_FLAVOR}${CLR_RST}"
 # Assigned rather than defaulted with :=, whose own closing brace would end at the first one
 # in the URL and leave it truncated.
 if [ -z "$AOSPA_OTA_URL" ]; then
-    AOSPA_OTA_URL='https://github.com/PredatorOS/OTA/releases/download/{version}/{filename}'
+    AOSPA_OTA_URL='https://sourceforge.net/projects/predatoros/files/{device}/{filename}/download'
+fi
+if [ -z "$AOSPA_DELTA_OTA_URL" ]; then
+    AOSPA_DELTA_OTA_URL="$AOSPA_OTA_URL"
 fi
 TARGET_KERNEL_OUT="$DIR_ROOT/$(get_build_var KERNEL_PREBUILT_DIR)"
 TARGET_KERNEL_VERSION="$(get_build_var TARGET_KERNEL_VERSION)"
@@ -393,6 +396,7 @@ case "${AOSPA_BUILD_VARIANT}" in
                 "$OTA_PACKAGE" $DELTA_PACKAGE \
                 --type "$AOSPA_BUILD_VARIANT" \
                 --url "$AOSPA_OTA_URL" \
+                --delta-url "$AOSPA_DELTA_OTA_URL" \
                 -o "$DEVICE.json"
             checkExit
             echo -e ""
