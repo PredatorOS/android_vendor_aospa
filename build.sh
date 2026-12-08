@@ -208,7 +208,7 @@ if [ -z "$AOSPA_OTA_URL" ]; then
     AOSPA_OTA_URL='https://sourceforge.net/projects/predatoros/files/{device}/{filename}/download'
 fi
 if [ -z "$AOSPA_DELTA_OTA_URL" ]; then
-    AOSPA_DELTA_OTA_URL="$AOSPA_OTA_URL"
+    AOSPA_DELTA_OTA_URL='https://github.com/PredatorOS/OTA/releases/download/{version}/{filename}'
 fi
 TARGET_KERNEL_OUT="$DIR_ROOT/$(get_build_var KERNEL_PREBUILT_DIR)"
 TARGET_KERNEL_VERSION="$(get_build_var TARGET_KERNEL_VERSION)"

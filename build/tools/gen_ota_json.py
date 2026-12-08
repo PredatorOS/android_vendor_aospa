@@ -60,6 +60,12 @@ def main():
         "--delta-url",
         help="Optional separate download URL template for incremental packages (defaults to --url).",
     )
+    parser.add_argument(
+        "--delta-max-size",
+        type=int,
+        default=1950 * 1024 * 1024,
+        help="Max size in bytes for --delta-url before falling back to --url (default: 1950 MiB, under GitHub 2 GiB limit).",
+    )
     parser.add_argument("--device", help="Defaults to the package's own device")
     parser.add_argument("--version", help="Defaults to the package's own version")
     parser.add_argument(
@@ -119,6 +125,7 @@ def main():
 
     files = [full_file]
 
+    delta_notes = []
     for incremental_zip in args.incremental_zips:
         incremental_meta = read_metadata(incremental_zip)
         source = incremental_meta.get("pre-build-incremental", "")
@@ -130,7 +137,17 @@ def main():
                 f"but the full package is {meta.get('post-build')}"
             )
         incremental_name = os.path.basename(incremental_zip)
+        incremental_size = os.path.getsize(incremental_zip)
         incremental_patch = incremental_meta.get("post-security-patch-level", "").strip()
+
+        chosen_delta_url = delta_url
+        if delta_url != args.url and args.delta_max_size > 0 and incremental_size > args.delta_max_size:
+            chosen_delta_url = args.url
+            delta_notes.append(
+                f"  note    {incremental_name} ({incremental_size} B) exceeds --delta-max-size "
+                f"({args.delta_max_size} B); using --url fallback"
+            )
+
         incremental_file = {
             "filename": incremental_name,
             # The updater picks this file only when it equals the device's own
@@ -139,8 +156,8 @@ def main():
             "os_sdk_level": int(incremental_meta.get("post-sdk-level", 0)),
             "ota_property_files": incremental_meta.get("ota-property-files", "").strip(),
             "sha256": sha256_of(incremental_zip),
-            "size": os.path.getsize(incremental_zip),
-            "url": delta_url.format(
+            "size": incremental_size,
+            "url": chosen_delta_url.format(
                 filename=incremental_name, device=device, version=version
             ),
         }
@@ -172,6 +189,8 @@ def main():
         print("  note    no ota-property-files; the updater will not stream this one")
     for f in files[1:]:
         print(f"  delta   from {f['incremental_from']}: {f['filename']} ({f['size']})")
+    for note in delta_notes:
+        print(note)
     return 0
 
 

@@ -6,20 +6,26 @@
 # Full-automation PredatorOS OTA archive & publish helper for build servers:
 #   - Maintains a local hot cache (~/predator/ota_base/<device>/) so daily
 #     --delta builds never re-download target_files.
-#   - Compresses target_files.zip with zstd (-T0 -3) when available (~11G -> ~5.5G).
-#   - Supports 3 archive backends (ARCHIVE_MODE in ~/.predator-publish.env):
-#       1) gdrive-relay  (default, Rp 0): uploads to Google Drive relay folder;
-#          Proxmox ReCasaOS auto-drains to its 450 GB /DATA disk and empties
-#          Google Drive. On a new build server, --pull-base automatically
-#          requests the latest file from Proxmox via the relay and pulls it!
-#       2) rclone-direct: stores directly in Google One / Cloudflare R2 via rclone.
-#       3) ssh: direct rsync over SSH to a ReCasaOS VM.
-#   - Optionally publishes public Delta OTA to GitHub Releases and Full OTA to
-#     SourceForge or Cloudflare R2.
+#   - Compresses target_files.zip with zstd (-T0 -3) (~11 GB -> ~5.5 GB) so it
+#     fits safely under SourceForge's 10 GB single-file mirror limit.
+#   - Default mode (ARCHIVE_MODE="sourceforge"):
+#       * Full OTA (4.8 GB)           -> SourceForge /files/<device>/
+#       * target_files.zip.zst (5.5G) -> SourceForge /files/target_files/<device>/
+#         (with automatic per-device retention + public --pull-base on any server)
+#       * Delta OTA (<= 1950 MiB)     -> GitHub Releases (PredatorOS/OTA)
+#         (automatically falls back to SourceForge /files/<device>/ if > 1950 MiB,
+#          matching gen_ota_json.py!)
+#   - Also supports gdrive-relay, rclone-direct, ssh, and local archive modes.
 
 set -euo pipefail
 
 CONFIG_FILE="${PREDATOR_PUBLISH_CONFIG:-$HOME/.predator-publish.env}"
+
+# Safe ceilings matching gen_ota_json.py & SourceForge FRS documentation:
+# - GitHub Releases hard limit is 2 GiB (2,147,483,648 B); use 1950 MiB margin.
+# - SourceForge mirror replication hard limit is 10 GB per file.
+GH_MAX_DELTA_BYTES=$((1950 * 1024 * 1024))
+SF_MAX_FILE_BYTES=$((9800 * 1000 * 1000))
 
 usage() {
     cat <<'EOF'
@@ -28,23 +34,23 @@ Usage:
       Create a starter config at ~/.predator-publish.env
 
   publish_ota.sh <device> [options]
-      Update local hot cache, archive target_files + OTA metadata, and publish.
+      Update local hot cache, archive target_files, and publish Full + Delta OTA.
 
   publish_ota.sh --pull-base <device> [dest_dir]
       Ensure the newest target_files.zip for <device> is ready locally for
-      --delta builds (uses local hot cache if present; otherwise fetches from
-      Google Drive / Proxmox relay / SSH automatically and decompresses .zst).
+      --delta builds (uses local hot cache if present; otherwise pulls from
+      SourceForge / configured archive backend and decompresses .zst).
 
 Options:
   --zip <path>          Specific full OTA zip (default: newest PredatorOS-*-<device>.zip)
   --dir <path>          Build root directory (default: current directory)
-  --mode <mode>         Override ARCHIVE_MODE: gdrive-relay | rclone-direct | ssh | local
-  --keep <N>            Remote retention count per device (default: KEEP_BUILDS or 2)
+  --mode <mode>         Override ARCHIVE_MODE: sourceforge | gdrive-relay | rclone-direct | ssh | local
+  --keep <N>            Retention count per device for target_files (default: KEEP_BUILDS or 2)
   --no-zstd             Do not compress target_files.zip with zstd before archiving
   --skip-target         Do not archive target_files.zip
-  --skip-full           Do not archive full OTA zip to cold storage
+  --skip-full           Do not publish/archive full OTA zip
   --force-remote        With --pull-base, ignore local hot cache and pull from remote
-  --publish-delta-gh    Upload delta zip to GitHub Releases
+  --publish-delta-gh    Upload delta zip to GitHub Releases (auto-fallback to SF if > 1950 MiB)
   --publish-full-sf     Upload full zip to SourceForge FRS
   --publish-r2          Upload full + delta zips to Cloudflare R2 via rclone
   --dry-run             Print actions without transferring or deleting files
@@ -60,55 +66,48 @@ write_starter_config() {
     cat > "$CONFIG_FILE" <<'EOF'
 # PredatorOS Full-Automation OTA Publish Config (~/.predator-publish.env)
 
-# Archive backend for target_files (choose one):
-#   gdrive-relay  : Upload to Google Drive relay -> Proxmox ReCasaOS auto-drains to 450 GB (Rp 0!)
+# Archive backend for target_files:
+#   sourceforge   : (Default, Rp 0 unlimited, multi-maintainer) SourceForge /files/target_files/<device>/
+#   gdrive-relay  : Google Drive 15 GB relay -> Proxmox ReCasaOS 450 GB auto-drain
 #   rclone-direct : Store directly in Google One (100 GB+) or Cloudflare R2 via rclone
 #   ssh           : Direct rsync over SSH to ReCasaOS VM
 #   local         : Local hot cache only (no remote target_files backup)
-ARCHIVE_MODE="gdrive-relay"
+ARCHIVE_MODE="sourceforge"
 
 # Local hot cache on this build server (keeps 1 latest base per device -> 0s download for daily delta)
 LOCAL_BASE_DIR="$HOME/predator/ota_base"
 
-# Compress target_files.zip with zstd (-T0 -3) if installed (~11 GB -> ~5.5 GB)
+# Compress target_files.zip with zstd (-T0 -3) (~11 GB -> ~5.5 GB, required for SourceForge 10 GB limit)
 USE_ZSTD=1
 
-# rclone remote root (used by gdrive-relay & rclone-direct)
-# Example: "gdrive:PredatorOS-Relay" (for gdrive-relay) or "r2:predatoros-private" (for rclone-direct)
-RCLONE_REMOTE="gdrive:PredatorOS-Relay"
-RCLONE_CHUNK_SIZE="64M"
-RELAY_POLL_SECONDS=15
-RELAY_TIMEOUT_SECONDS=3600
-
-# SSH archive settings (only used when ARCHIVE_MODE="ssh")
-RECASAOS_HOST="recasaos"
-RECASAOS_BASE="/DATA/predatoros"
-
-# Keep newest N archived builds per device (0 = keep all)
+# Keep newest N archived target_files per device (0 = keep all)
 KEEP_BUILDS=2
 
-# Also archive full OTA zip into remote cold storage? (0 = keep only target_files + delta + json)
-ARCHIVE_FULL_REMOTE=0
+# --- SourceForge FRS Settings (Full OTA + target_files + oversized Delta fallback) ---
+# Add your SSH public key in SourceForge Account -> SSH Settings so rsync/sftp needs no password.
+PUBLISH_FULL_SF=1
+SF_USER=""
+SF_PROJECT="predatoros"
 
-# --- Public OTA Publish Targets (for HP PredatorOS Updater & Website) ---
-
-# 1. Delta / Patch OTA (~25 MB) -> GitHub Releases (fast CDN, free, streaming-ready)
+# --- GitHub Releases Settings (Delta / Patch OTA <= 1950 MiB; auto-fallback to SF if larger) ---
 PUBLISH_DELTA_GH=1
 GH_OTA_REPO="PredatorOS/OTA"
 GH_OTA_TAG=""  # Auto-detected from zip version (e.g. 1.0) when empty
 
-# 2. Full OTA (~4.8 GB) -> SourceForge FRS (free unlimited storage)
-PUBLISH_FULL_SF=0
-SF_USER=""
-SF_PROJECT="predatoros"
-
-# 3. Optional: Full + Delta -> Cloudflare R2 via rclone (custom domain dl.domain, $0 egress)
+# --- Optional: Cloudflare R2 / rclone / SSH settings ---
 PUBLISH_R2=0
 R2_REMOTE=""  # e.g. r2:predatoros-ota
+RCLONE_REMOTE="gdrive:PredatorOS-Relay"
+RCLONE_CHUNK_SIZE="64M"
+RELAY_POLL_SECONDS=15
+RELAY_TIMEOUT_SECONDS=3600
+RECASAOS_HOST="recasaos"
+RECASAOS_BASE="/DATA/predatoros"
+ARCHIVE_FULL_REMOTE=0
 EOF
     chmod 600 "$CONFIG_FILE"
     echo "Created config: $CONFIG_FILE"
-    echo "Next: configure rclone remote (e.g. 'rclone config' -> name 'gdrive') and edit $CONFIG_FILE."
+    echo "Edit SF_USER (your SourceForge username) in $CONFIG_FILE before running publish_ota.sh."
 }
 
 log() {
@@ -137,6 +136,10 @@ run_cmd() {
     fi
 }
 
+file_size_bytes() {
+    stat -c%s "$1"
+}
+
 find_rclone() {
     if command -v rclone >/dev/null 2>&1; then
         command -v rclone
@@ -148,16 +151,115 @@ find_rclone() {
     fi
 }
 
+sf_ensure_dir() {
+    local rel_path="$1"
+    [ -n "$SF_USER" ] || die "SF_USER is empty; set SF_USER in $CONFIG_FILE"
+    local base="/home/frs/project/${SF_PROJECT}"
+    local cur="$base"
+    local batch=""
+    IFS='/' read -r -a segs <<< "$rel_path"
+    for seg in "${segs[@]}"; do
+        [ -n "$seg" ] || continue
+        cur="${cur}/${seg}"
+        batch+="-mkdir ${cur}"$'\n'
+    done
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[dry-run] sftp -b - ${SF_USER}@frs.sourceforge.net (mkdir ${cur})"
+    else
+        printf '%s' "$batch" | sftp -q -o BatchMode=no -b - "${SF_USER}@frs.sourceforge.net" >/dev/null 2>&1 || true
+    fi
+}
+
+sf_upload_file() {
+    local local_file="$1"
+    local rel_dir="$2"
+    [ -n "$SF_USER" ] || die "SF_USER is empty; set SF_USER in $CONFIG_FILE"
+    if [ "$DRY_RUN" = "0" ]; then
+        local sz
+        sz="$(file_size_bytes "$local_file")"
+        if [ "$sz" -gt "$SF_MAX_FILE_BYTES" ]; then
+            die "$(basename "$local_file") is ${sz} bytes (>10 GB SourceForge mirror limit!). Enable USE_ZSTD=1 and install zstd so target_files compresses to ~5.5 GB."
+        fi
+    fi
+    sf_ensure_dir "$rel_dir"
+    run_cmd rsync -avP --partial -e ssh "$local_file" \
+        "${SF_USER}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/${rel_dir}/"
+}
+
+sf_prune_target_files() {
+    local rel_dir="target_files/${DEVICE}"
+    local remote_dir="/home/frs/project/${SF_PROJECT}/${rel_dir}"
+    [ "$KEEP_BUILDS" -gt 0 ] || return 0
+    [ -n "$SF_USER" ] || return 0
+    log "Enforcing retention on SourceForge (${rel_dir}, keep newest ${KEEP_BUILDS})..."
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[dry-run] sftp ls -1t ${remote_dir} and remove target_files older than ${KEEP_BUILDS}"
+        return 0
+    fi
+    local listing
+    listing="$(printf 'ls -1t %s\n' "$remote_dir" | sftp -q -b - "${SF_USER}@frs.sourceforge.net" 2>/dev/null \
+        | grep -E 'target_files\.zip(\.zst)?$' || true)"
+    local count=0
+    local rm_batch=""
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        count=$((count + 1))
+        if [ "$count" -gt "$KEEP_BUILDS" ]; then
+            echo "  pruning $(basename "$entry")"
+            rm_batch+="rm ${entry}"$'\n'
+        fi
+    done <<< "$listing"
+    if [ -n "$rm_batch" ]; then
+        printf '%s' "$rm_batch" | sftp -q -b - "${SF_USER}@frs.sourceforge.net" >/dev/null 2>&1 || true
+    fi
+}
+
+sf_find_latest_rss_url() {
+    local project="$1"
+    local device="$2"
+    local rss_url="https://sourceforge.net/projects/${project}/rss?path=/target_files/${device}"
+    python3 - "$rss_url" <<'PY'
+import sys, urllib.request, xml.etree.ElementTree as ET
+url = sys.argv[1]
+req = urllib.request.Request(url, headers={"User-Agent": "PredatorOS-UpdaterTools/1.0"})
+try:
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        xml_data = resp.read()
+except Exception:
+    sys.exit(0)
+root = ET.fromstring(xml_data)
+for item in root.findall("./channel/item"):
+    link = (item.findtext("link") or "").strip()
+    title = (item.findtext("title") or "").strip()
+    if title.endswith("-target_files.zip.zst") or title.endswith("-target_files.zip"):
+        print(f"{title.rsplit('/', 1)[-1]}\t{link}")
+        sys.exit(0)
+PY
+}
+
+find_zstd() {
+    if command -v zstd >/dev/null 2>&1; then
+        command -v zstd
+    elif [ -x "$HOME/.local/bin/zstd" ]; then
+        echo "$HOME/.local/bin/zstd"
+    elif [ -x "./out/host/linux-x86/bin/zstd" ]; then
+        echo "./out/host/linux-x86/bin/zstd"
+    else
+        return 1
+    fi
+}
+
 decompress_if_zst() {
     local archive="$1"
     if [[ "$archive" == *.zst ]]; then
-        command -v zstd >/dev/null 2>&1 || die "File is zstd-compressed ($archive) but 'zstd' is not installed."
+        local zstd_bin
+        zstd_bin="$(find_zstd)" || die "File is zstd-compressed ($archive) but 'zstd' is not installed."
         local out_zip="${archive%.zst}"
         if [ -f "$out_zip" ]; then
             log "Using already-extracted base: ${out_zip}"
         else
             log "Decompressing $(basename "$archive") -> $(basename "$out_zip")..."
-            run_cmd zstd -d -T0 -f "$archive" -o "$out_zip"
+            run_cmd "$zstd_bin" -d -T0 -f "$archive" -o "$out_zip"
         fi
         printf '%s\n' "$out_zip"
     else
@@ -171,25 +273,25 @@ if [ -f "$CONFIG_FILE" ]; then
     source "$CONFIG_FILE"
 fi
 
-ARCHIVE_MODE="${ARCHIVE_MODE:-gdrive-relay}"
+ARCHIVE_MODE="${ARCHIVE_MODE:-sourceforge}"
 LOCAL_BASE_DIR="${LOCAL_BASE_DIR:-$HOME/predator/ota_base}"
 USE_ZSTD="${USE_ZSTD:-1}"
+KEEP_BUILDS="${KEEP_BUILDS:-2}"
+PUBLISH_FULL_SF="${PUBLISH_FULL_SF:-1}"
+SF_USER="${SF_USER:-}"
+SF_PROJECT="${SF_PROJECT:-predatoros}"
+PUBLISH_DELTA_GH="${PUBLISH_DELTA_GH:-1}"
+GH_OTA_REPO="${GH_OTA_REPO:-PredatorOS/OTA}"
+GH_OTA_TAG="${GH_OTA_TAG:-}"
+PUBLISH_R2="${PUBLISH_R2:-0}"
+R2_REMOTE="${R2_REMOTE:-}"
 RCLONE_REMOTE="${RCLONE_REMOTE:-gdrive:PredatorOS-Relay}"
 RCLONE_CHUNK_SIZE="${RCLONE_CHUNK_SIZE:-64M}"
 RELAY_POLL_SECONDS="${RELAY_POLL_SECONDS:-15}"
 RELAY_TIMEOUT_SECONDS="${RELAY_TIMEOUT_SECONDS:-3600}"
 RECASAOS_HOST="${RECASAOS_HOST:-recasaos}"
 RECASAOS_BASE="${RECASAOS_BASE:-/DATA/predatoros}"
-KEEP_BUILDS="${KEEP_BUILDS:-2}"
 ARCHIVE_FULL_REMOTE="${ARCHIVE_FULL_REMOTE:-0}"
-PUBLISH_DELTA_GH="${PUBLISH_DELTA_GH:-0}"
-GH_OTA_REPO="${GH_OTA_REPO:-PredatorOS/OTA}"
-GH_OTA_TAG="${GH_OTA_TAG:-}"
-PUBLISH_FULL_SF="${PUBLISH_FULL_SF:-0}"
-SF_USER="${SF_USER:-}"
-SF_PROJECT="${SF_PROJECT:-predatoros}"
-PUBLISH_R2="${PUBLISH_R2:-0}"
-R2_REMOTE="${R2_REMOTE:-}"
 
 BUILD_DIR="."
 FULL_ZIP=""
@@ -242,7 +344,7 @@ while [ $# -gt 0 ]; do
             ;;
         --mode)
             shift
-            [ $# -gt 0 ] || die "--mode requires gdrive-relay|rclone-direct|ssh|local"
+            [ $# -gt 0 ] || die "--mode requires sourceforge|gdrive-relay|rclone-direct|ssh|local"
             ARCHIVE_MODE="$1"
             shift
             ;;
@@ -331,6 +433,32 @@ if [ "$MODE" = "pull" ]; then
     fi
 
     case "$ARCHIVE_MODE" in
+        sourceforge)
+            log "Looking up latest archived target_files for ${DEVICE} on SourceForge (${SF_PROJECT}/target_files/${DEVICE})..."
+            if [ "$DRY_RUN" = "1" ]; then
+                echo "[dry-run] query https://sourceforge.net/projects/${SF_PROJECT}/rss?path=/target_files/${DEVICE}"
+                echo "[dry-run] curl -fSL -C - <url> -o ${PULL_DEST}/<filename>"
+                exit 0
+            fi
+            SF_ENTRY="$(sf_find_latest_rss_url "$SF_PROJECT" "$DEVICE" || true)"
+            if [ -n "$SF_ENTRY" ]; then
+                SF_NAME="$(printf '%s' "$SF_ENTRY" | cut -f1)"
+                SF_URL="$(printf '%s' "$SF_ENTRY" | cut -f2)"
+                log "Downloading ${SF_NAME} from SourceForge CDN -> ${PULL_DEST}/${SF_NAME}"
+                curl -fSL -C - "$SF_URL" -o "${PULL_DEST}/${SF_NAME}"
+            elif [ -n "$SF_USER" ]; then
+                warn "RSS feed returned no entry yet; falling back to SFTP/rsync on frs.sourceforge.net..."
+                REMOTE_DIR="/home/frs/project/${SF_PROJECT}/target_files/${DEVICE}"
+                LATEST_SF="$(printf 'ls -1t %s\n' "$REMOTE_DIR" | sftp -q -b - "${SF_USER}@frs.sourceforge.net" 2>/dev/null \
+                    | grep -E 'target_files\.zip(\.zst)?$' | head -n 1 || true)"
+                [ -n "$LATEST_SF" ] || die "No target_files found in SourceForge ${REMOTE_DIR}"
+                log "Pulling $(basename "$LATEST_SF") via rsync..."
+                rsync -avP --partial -e ssh "${SF_USER}@frs.sourceforge.net:${LATEST_SF}" "${PULL_DEST}/"
+            else
+                die "No target_files found in SourceForge RSS for ${SF_PROJECT}/target_files/${DEVICE} (and SF_USER is unset for SFTP fallback)."
+            fi
+            ;;
+
         gdrive-relay)
             RCLONE_BIN="$(find_rclone)"
             REQ_PATH="${RCLONE_REMOTE}/requests/${DEVICE}.req"
@@ -343,21 +471,21 @@ if [ "$MODE" = "pull" ]; then
                 exit 0
             fi
             printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | "$RCLONE_BIN" rcat "$REQ_PATH"
-            log "Request sent (${REQ_PATH}). Waiting for Proxmox worker to upload to ${READY_DIR}/..."
+            log "Request sent (${REQ_PATH}). Waiting for Proxmox worker..."
             WAITED=0
             while true; do
                 if "$RCLONE_BIN" lsf "${READY_DIR}" 2>/dev/null | grep -qx '\.ready'; then
                     break
                 fi
                 if [ "$WAITED" -ge "$RELAY_TIMEOUT_SECONDS" ]; then
-                    die "Timed out waiting for Proxmox relay after ${RELAY_TIMEOUT_SECONDS}s. Check predator-relay-worker on Proxmox."
+                    die "Timed out waiting for Proxmox relay after ${RELAY_TIMEOUT_SECONDS}s."
                 fi
                 sleep "$RELAY_POLL_SECONDS"
                 WAITED=$((WAITED + RELAY_POLL_SECONDS))
                 printf '  waiting... (%ds)\r' "$WAITED"
             done
             printf '\n'
-            log "Proxmox upload complete! Moving from Google Drive -> ${PULL_DEST}/ (empties GDrive)..."
+            log "Moving from Google Drive -> ${PULL_DEST}/ (empties GDrive)..."
             "$RCLONE_BIN" move --progress --transfers 4 --drive-chunk-size "$RCLONE_CHUNK_SIZE" \
                 --drive-use-trash=false --exclude '.ready' "${READY_DIR}/" "${PULL_DEST}/"
             "$RCLONE_BIN" deletefile --drive-use-trash=false "${READY_DIR}/.ready" 2>/dev/null || true
@@ -437,7 +565,7 @@ OTA_JSON=""
 IFS='-' read -r _ DETECTED_VERSION _ <<< "$BASE_NAME"
 RELEASE_TAG="${GH_OTA_TAG:-$DETECTED_VERSION}"
 
-log "Build detected for ${DEVICE} (mode: ${ARCHIVE_MODE}):"
+log "Build detected for ${DEVICE} (archive mode: ${ARCHIVE_MODE}):"
 echo "  Full OTA     : ${FULL_ZIP} ($(du -h "$FULL_ZIP" | cut -f1))"
 [ -n "$DELTA_ZIP" ]        && echo "  Delta OTA    : ${DELTA_ZIP} ($(du -h "$DELTA_ZIP" | cut -f1))"
 [ -n "$TARGET_FILES_ZIP" ] && echo "  target_files : ${TARGET_FILES_ZIP} ($(du -h "$TARGET_FILES_ZIP" | cut -f1))"
@@ -448,19 +576,21 @@ TARGET_ARCHIVE_FILE=""
 if [ "$SKIP_TARGET" = "0" ] && [ -n "$TARGET_FILES_ZIP" ]; then
     HOT_DIR="${LOCAL_BASE_DIR}/${DEVICE}"
     run_cmd mkdir -p "$HOT_DIR"
-    if [ "$USE_ZSTD" = "1" ] && command -v zstd >/dev/null 2>&1; then
+    if [ "$USE_ZSTD" = "1" ] && ZSTD_BIN="$(find_zstd)"; then
         TARGET_ARCHIVE_FILE="${HOT_DIR}/$(basename "$TARGET_FILES_ZIP").zst"
         log "Compressing target_files with zstd (-T0 -3) -> ${TARGET_ARCHIVE_FILE}..."
-        run_cmd zstd -T0 -3 -f "$TARGET_FILES_ZIP" -o "$TARGET_ARCHIVE_FILE"
+        run_cmd "$ZSTD_BIN" -T0 -3 -f "$TARGET_FILES_ZIP" -o "$TARGET_ARCHIVE_FILE"
         if [ "$DRY_RUN" = "0" ] && [ -f "$TARGET_ARCHIVE_FILE" ]; then
-            log "Compressed size: $(du -h "$TARGET_ARCHIVE_FILE" | cut -f1)"
+            log "Compressed target_files size: $(du -h "$TARGET_ARCHIVE_FILE" | cut -f1)"
         fi
     else
+        if [ "$ARCHIVE_MODE" = "sourceforge" ]; then
+            warn "zstd not found; raw target_files.zip will fail SourceForge if >10 GB!"
+        fi
         TARGET_ARCHIVE_FILE="${HOT_DIR}/$(basename "$TARGET_FILES_ZIP")"
         log "Updating local hot cache -> ${TARGET_ARCHIVE_FILE}"
         run_cmd cp -f "$TARGET_FILES_ZIP" "$TARGET_ARCHIVE_FILE"
     fi
-    # Keep only the newest archive in local hot cache to save ServerHive disk
     if [ "$DRY_RUN" = "0" ]; then
         find "$HOT_DIR" -maxdepth 1 -type f \( -name '*-target_files.zip' -o -name '*-target_files.zip.zst' \) ! -path "$TARGET_ARCHIVE_FILE" -delete
     else
@@ -468,8 +598,16 @@ if [ "$SKIP_TARGET" = "0" ] && [ -n "$TARGET_FILES_ZIP" ]; then
     fi
 fi
 
-# 2. Archive target_files (+ metadata) to configured cold backend
+# 2. Archive target_files to configured backend
 case "$ARCHIVE_MODE" in
+    sourceforge)
+        if [ -n "$TARGET_ARCHIVE_FILE" ]; then
+            log "Uploading target_files -> SourceForge (${SF_PROJECT}/files/target_files/${DEVICE}/)..."
+            sf_upload_file "$TARGET_ARCHIVE_FILE" "target_files/${DEVICE}"
+            sf_prune_target_files
+        fi
+        ;;
+
     gdrive-relay)
         RCLONE_BIN="$(find_rclone)"
         if [ -n "$TARGET_ARCHIVE_FILE" ]; then
@@ -484,7 +622,6 @@ case "$ARCHIVE_MODE" in
         if [ "$ARCHIVE_FULL_REMOTE" = "1" ] && [ "$SKIP_FULL" = "0" ]; then
             run_cmd "$RCLONE_BIN" copy --progress --drive-chunk-size "$RCLONE_CHUNK_SIZE" "$FULL_ZIP" "$OTA_DEST"
         fi
-        log "Relay upload complete! Proxmox worker will auto-move to /DATA/predatoros/ and clear Google Drive."
         ;;
 
     rclone-direct)
@@ -524,31 +661,6 @@ case "$ARCHIVE_MODE" in
             log "Archiving OTA outputs -> ${RECASAOS_HOST}:${REMOTE_OTA_DIR}/"
             run_cmd rsync -ah --partial --info=progress2 "${OTA_FILES[@]}" "${RECASAOS_HOST}:${REMOTE_OTA_DIR}/"
         fi
-        if [ "$KEEP_BUILDS" -gt 0 ]; then
-            log "Enforcing retention on ${RECASAOS_HOST} (keep newest ${KEEP_BUILDS})..."
-            PRUNE_SCRIPT="set -e
-prune_glob() {
-    dir=\"\$1\"; pattern=\"\$2\"; keep=\"\$3\"
-    [ -d \"\$dir\" ] || return 0
-    files=\$(ls -1t \"\$dir\"/\$pattern 2>/dev/null || true)
-    count=0
-    while IFS= read -r f; do
-        [ -n \"\$f\" ] || continue
-        count=\$((count + 1))
-        if [ \"\$count\" -gt \"\$keep\" ]; then
-            echo \"  pruning \$(basename \"\$f\")\"
-            rm -f -- \"\$f\"
-        fi
-    done <<END_LIST
-\$files
-END_LIST
-}
-prune_glob '${REMOTE_TF_DIR}' '*-target_files.zip*' '${KEEP_BUILDS}'
-prune_glob '${REMOTE_OTA_DIR}' '*-${DEVICE}.zip' '${KEEP_BUILDS}'
-prune_glob '${REMOTE_OTA_DIR}' '*-${DEVICE}-delta.zip' '${KEEP_BUILDS}'
-df -h '${RECASAOS_BASE}' | tail -n 1"
-            run_cmd ssh "$RECASAOS_HOST" "$PRUNE_SCRIPT"
-        fi
         ;;
 
     local)
@@ -560,27 +672,53 @@ df -h '${RECASAOS_BASE}' | tail -n 1"
         ;;
 esac
 
-# 3. Publish public OTA packages (for PredatorOS Updater & Website)
-if [ "$PUBLISH_DELTA_GH" = "1" ] && [ -n "$DELTA_ZIP" ]; then
-    command -v gh >/dev/null 2>&1 || die "gh CLI not found; install GitHub CLI to use PUBLISH_DELTA_GH"
-    [ -n "$RELEASE_TAG" ] || die "Could not determine GitHub release tag; set GH_OTA_TAG in $CONFIG_FILE"
-    log "Publishing delta zip to GitHub Releases (${GH_OTA_REPO} tag ${RELEASE_TAG})..."
-    run_cmd gh release upload "$RELEASE_TAG" "$DELTA_ZIP" --repo "$GH_OTA_REPO" --clobber
+# 3. Publish Full OTA
+if [ "$SKIP_FULL" = "0" ]; then
+    if [ "$PUBLISH_FULL_SF" = "1" ]; then
+        log "Publishing full OTA -> SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
+        sf_upload_file "$FULL_ZIP" "${DEVICE}"
+    fi
+    if [ "$PUBLISH_R2" = "1" ]; then
+        RCLONE_BIN="$(find_rclone)"
+        [ -n "$R2_REMOTE" ] || die "R2_REMOTE is empty; set R2_REMOTE in $CONFIG_FILE"
+        log "Publishing full OTA -> Cloudflare R2 (${R2_REMOTE}/${DEVICE}/)..."
+        run_cmd "$RCLONE_BIN" copy --progress "$FULL_ZIP" "${R2_REMOTE}/${DEVICE}/"
+    fi
 fi
 
-if [ "$PUBLISH_FULL_SF" = "1" ]; then
-    [ -n "$SF_USER" ] || die "SF_USER is empty; set SF_USER in $CONFIG_FILE"
-    log "Publishing full zip to SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
-    run_cmd rsync -avP --partial -e ssh "$FULL_ZIP" \
-        "${SF_USER}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/${DEVICE}/"
+# 4. Publish Delta OTA (GitHub Releases if <= 1950 MiB, automatic fallback to SourceForge if larger)
+if [ -n "$DELTA_ZIP" ]; then
+    DELTA_BYTES="$(file_size_bytes "$DELTA_ZIP")"
+    if [ "$PUBLISH_DELTA_GH" = "1" ]; then
+        if [ "$DELTA_BYTES" -le "$GH_MAX_DELTA_BYTES" ]; then
+            command -v gh >/dev/null 2>&1 || die "gh CLI not found; install GitHub CLI to publish delta to GitHub Releases"
+            [ -n "$RELEASE_TAG" ] || die "Could not determine GitHub release tag; set GH_OTA_TAG in $CONFIG_FILE"
+            if [ "$DRY_RUN" = "0" ]; then
+                if ! gh release view "$RELEASE_TAG" --repo "$GH_OTA_REPO" >/dev/null 2>&1; then
+                    log "Creating missing GitHub release tag ${RELEASE_TAG} on ${GH_OTA_REPO}..."
+                    gh release create "$RELEASE_TAG" --repo "$GH_OTA_REPO" \
+                        --title "PredatorOS ${RELEASE_TAG}" \
+                        --notes "Official PredatorOS ${RELEASE_TAG} incremental delta OTA packages."
+                fi
+            fi
+            log "Publishing delta OTA ($(du -h "$DELTA_ZIP" | cut -f1)) -> GitHub Releases (${GH_OTA_REPO} tag ${RELEASE_TAG})..."
+            run_cmd gh release upload "$RELEASE_TAG" "$DELTA_ZIP" --repo "$GH_OTA_REPO" --clobber
+        else
+            warn "Delta OTA ($(du -h "$DELTA_ZIP" | cut -f1), ${DELTA_BYTES} B) exceeds GitHub 2 GiB limit!"
+            warn "Automatically falling back to SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
+            sf_upload_file "$DELTA_ZIP" "${DEVICE}"
+        fi
+    elif [ "$PUBLISH_FULL_SF" = "1" ]; then
+        log "Publishing delta OTA -> SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
+        sf_upload_file "$DELTA_ZIP" "${DEVICE}"
+    fi
+
+    if [ "$PUBLISH_R2" = "1" ]; then
+        RCLONE_BIN="$(find_rclone)"
+        [ -n "$R2_REMOTE" ] || die "R2_REMOTE is empty; set R2_REMOTE in $CONFIG_FILE"
+        log "Publishing delta OTA -> Cloudflare R2 (${R2_REMOTE}/${DEVICE}/)..."
+        run_cmd "$RCLONE_BIN" copy --progress "$DELTA_ZIP" "${R2_REMOTE}/${DEVICE}/"
+    fi
 fi
 
-if [ "$PUBLISH_R2" = "1" ]; then
-    RCLONE_BIN="$(find_rclone)"
-    [ -n "$R2_REMOTE" ] || die "R2_REMOTE is empty; set R2_REMOTE in $CONFIG_FILE (e.g. r2:predatoros-ota)"
-    log "Publishing OTA packages to Cloudflare R2 (${R2_REMOTE}/${DEVICE}/)..."
-    run_cmd "$RCLONE_BIN" copy --progress "$FULL_ZIP" "${R2_REMOTE}/${DEVICE}/"
-    [ -n "$DELTA_ZIP" ] && run_cmd "$RCLONE_BIN" copy --progress "$DELTA_ZIP" "${R2_REMOTE}/${DEVICE}/"
-fi
-
-log "Done! All automation steps completed."
+log "Done! Next step: commit ${DEVICE}.json to PredatorOS/OTA."
