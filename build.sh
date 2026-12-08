@@ -43,7 +43,7 @@ function showHelpAndExit {
         echo -e "${CLR_BLD_BLU}  -s, --sign-keys       Specify path to sign key mappings${CLR_RST}"
         echo -e "${CLR_BLD_BLU}  -p, --pwfile          Specify path to sign key password file${CLR_RST}"
         echo -e "${CLR_BLD_BLU}  -b, --backup-unsigned Store a copy of unsigned package along with signed${CLR_RST}"
-        echo -e "${CLR_BLD_BLU}  -d, --delta           Generate a delta ota from the specified signed target_files zip${CLR_RST}"
+        echo -e "${CLR_BLD_BLU}  -d, --delta           Generate a delta ota from the specified target_files zip (or 'auto' for latest)${CLR_RST}"
         echo -e "${CLR_BLD_BLU}  -z, --imgzip          Generate fastboot flashable image zip from signed target_files${CLR_RST}"
         echo -e "${CLR_BLD_BLU}  -n, --version         Specify build minor version (number)${CLR_RST}"
         echo -e "${CLR_BLD_BLU}  -g, --gms             Build with GMS (package is tagged -gms)${CLR_RST}"
@@ -210,6 +210,21 @@ fi
 if [ -z "$AOSPA_DELTA_OTA_URL" ]; then
     AOSPA_DELTA_OTA_URL='https://github.com/PredatorOS/OTA/releases/download/{version}/{filename}'
 fi
+
+# --delta auto resolves the newest published target_files.zip (from local hot cache
+# or SourceForge/configured archive backend); gracefully builds full-only on first release.
+if [ "$DELTA_TARGET_FILES" = "auto" ]; then
+    echo -e "${CLR_BLD_BLU}Resolving latest base target_files for ${DEVICE}${CLR_RST}"
+    DELTA_TARGET_FILES="$("$DIR_ROOT"/vendor/aospa/build/tools/publish_ota.sh \
+        --pull-base "$DEVICE" --print-path --allow-missing)"
+    checkExit
+    if [ -n "$DELTA_TARGET_FILES" ]; then
+        echo -e "${CLR_BLD_GRN}Delta base:${CLR_RST} ${DELTA_TARGET_FILES}"
+    else
+        echo -e "${CLR_BLD_CYA}No previous target_files found for ${DEVICE}; building full OTA only.${CLR_RST}"
+    fi
+fi
+
 TARGET_KERNEL_OUT="$DIR_ROOT/$(get_build_var KERNEL_PREBUILT_DIR)"
 TARGET_KERNEL_VERSION="$(get_build_var TARGET_KERNEL_VERSION)"
 # kernel_platform variant: gki on 6.1 targets, perf or consolidate on 6.6 ones

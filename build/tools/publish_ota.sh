@@ -53,6 +53,8 @@ Options:
   --skip-target         Do not archive target_files.zip
   --skip-full           Do not publish/archive full OTA zip
   --force-remote        With --pull-base, ignore local hot cache and pull from remote
+  --print-path          With --pull-base, print only the resolved target_files.zip path to stdout
+  --allow-missing       With --pull-base, exit 0 with empty output if no previous build exists yet
   --publish-delta-gh    Upload delta zip to GitHub Releases (auto-fallback to SF if > 1950 MiB)
   --publish-full-sf     Upload full zip to SourceForge FRS
   --publish-r2          Upload full + delta zips to Cloudflare R2 via rclone
@@ -112,7 +114,11 @@ EOF
 }
 
 log() {
-    printf '\033[1;36m[publish_ota]\033[0m %s\n' "$*"
+    if [ "${PRINT_PATH:-0}" = "1" ]; then
+        printf '\033[1;36m[publish_ota]\033[0m %s\n' "$*" >&2
+    else
+        printf '\033[1;36m[publish_ota]\033[0m %s\n' "$*"
+    fi
 }
 
 warn() {
@@ -292,7 +298,7 @@ sf_find_latest_rss() {
     local device="$2"
     local rss_url="https://sourceforge.net/projects/${project}/rss?path=/target_files/${device}"
     python3 - "$rss_url" <<'PY'
-import sys, urllib.request, xml.etree.ElementTree as ET
+import email.utils, sys, urllib.request, xml.etree.ElementTree as ET
 url = sys.argv[1]
 req = urllib.request.Request(url, headers={"User-Agent": "PredatorOS-UpdaterTools/1.0"})
 try:
@@ -301,22 +307,31 @@ try:
 except Exception:
     sys.exit(0)
 root = ET.fromstring(xml_data)
-items = []
+metas = []
+singles = []
 for item in root.findall("./channel/item"):
     link = (item.findtext("link") or "").strip()
     title = (item.findtext("title") or "").strip()
+    pub = (item.findtext("pubDate") or "").strip()
+    ts = 0.0
+    if pub:
+        try:
+            ts = email.utils.parsedate_to_datetime(pub).timestamp()
+        except Exception:
+            ts = 0.0
     name = title.rsplit("/", 1)[-1]
-    items.append((name, link))
-# Prefer .meta manifest (uploaded last, supports multi-part & SHA-256 verification)
-for name, link in items:
     if name.endswith("-target_files.zip.meta"):
-        print(f"meta\t{name}\t{link}")
-        sys.exit(0)
-# Fallback to legacy single-file zip
-for name, link in items:
-    if name.endswith("-target_files.zip"):
-        print(f"single\t{name}\t{link}")
-        sys.exit(0)
+        metas.append((ts, name, link))
+    elif name.endswith("-target_files.zip"):
+        singles.append((ts, name, link))
+if metas:
+    metas.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    _, name, link = metas[0]
+    print(f"meta\t{name}\t{link}")
+elif singles:
+    singles.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    _, name, link = singles[0]
+    print(f"single\t{name}\t{link}")
 PY
 }
 
@@ -368,11 +383,32 @@ FULL_ZIP=""
 SKIP_TARGET=0
 SKIP_FULL=0
 FORCE_REMOTE=0
+PRINT_PATH=0
+ALLOW_MISSING=0
 FORCE_INIT=0
 DRY_RUN=0
 MODE="publish"
 DEVICE=""
 PULL_DEST=""
+
+handle_missing_base() {
+    if [ "$ALLOW_MISSING" = "1" ]; then
+        warn "$1"
+        exit 0
+    else
+        die "$1"
+    fi
+}
+
+emit_pulled_path() {
+    local path="$1"
+    if [ "$PRINT_PATH" = "1" ]; then
+        printf '%s\n' "$path" >&3
+    else
+        log "Ready! Run your delta build with:"
+        echo "  ./rom-build.sh ${DEVICE} --delta \"${path}\""
+    fi
+}
 
 if [ $# -eq 0 ]; then
     usage
@@ -436,6 +472,14 @@ while [ $# -gt 0 ]; do
             FORCE_REMOTE=1
             shift
             ;;
+        --print-path)
+            PRINT_PATH=1
+            shift
+            ;;
+        --allow-missing)
+            ALLOW_MISSING=1
+            shift
+            ;;
         --publish-delta-gh)
             PUBLISH_DELTA_GH=1
             shift
@@ -483,6 +527,10 @@ fi
 # MODE: --pull-base <device>
 # ==============================================================================
 if [ "$MODE" = "pull" ]; then
+    if [ "$PRINT_PATH" = "1" ]; then
+        exec 3>&1 1>&2
+    fi
+
     PULL_DEST="${PULL_DEST:-${LOCAL_BASE_DIR}/${DEVICE}}"
     mkdir -p "$PULL_DEST"
 
@@ -491,8 +539,7 @@ if [ "$MODE" = "pull" ]; then
         LOCAL_HIT="$(find "$PULL_DEST" -maxdepth 1 -type f -name '*-target_files.zip' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
         if [ -n "$LOCAL_HIT" ]; then
             log "Local hot cache hit: ${LOCAL_HIT}"
-            log "Ready! Run your delta build with:"
-            echo "  ./rom-build.sh ${DEVICE} --delta \"${LOCAL_HIT}\""
+            emit_pulled_path "$LOCAL_HIT"
             exit 0
         fi
     fi
@@ -525,10 +572,10 @@ if [ "$MODE" = "pull" ]; then
                 REMOTE_DIR="/home/frs/project/${SF_PROJECT}/${REL_DIR}"
                 LATEST_META="$(printf 'ls -1t %s\n' "$REMOTE_DIR" | sftp -q -b - "${SF_USER}@frs.sourceforge.net" 2>/dev/null \
                     | grep -E 'target_files\.zip\.meta$' | head -n 1 || true)"
-                [ -n "$LATEST_META" ] || die "No target_files manifest found in SourceForge ${REMOTE_DIR}"
+                [ -n "$LATEST_META" ] || handle_missing_base "No target_files manifest found in SourceForge ${REMOTE_DIR}"
                 rsync -avP -e ssh "${SF_USER}@frs.sourceforge.net:${LATEST_META}" "$META_TMP"
             else
-                die "No target_files found in SourceForge RSS for ${SF_PROJECT}/${REL_DIR} (and SF_USER is unset for SFTP fallback)."
+                handle_missing_base "No target_files found in SourceForge RSS for ${SF_PROJECT}/${REL_DIR}."
             fi
 
             if [ -f "$META_TMP" ]; then
@@ -605,7 +652,7 @@ if [ "$MODE" = "pull" ]; then
                 exit 0
             fi
             LATEST_NAME="$("$RCLONE_BIN" lsf --format "tp" --files-only "${REMOTE_DIR}" 2>/dev/null | sort -r | head -n 1 | cut -d';' -f2- || true)"
-            [ -n "$LATEST_NAME" ] || die "No target_files found in ${REMOTE_DIR}"
+            [ -n "$LATEST_NAME" ] || handle_missing_base "No target_files found in ${REMOTE_DIR}"
             "$RCLONE_BIN" copy --progress --drive-chunk-size "$RCLONE_CHUNK_SIZE" \
                 "${REMOTE_DIR}/${LATEST_NAME}" "${PULL_DEST}/"
             ;;
@@ -617,12 +664,12 @@ if [ "$MODE" = "pull" ]; then
                 exit 0
             fi
             LATEST_REMOTE="$(ssh "$RECASAOS_HOST" "ls -1t '${REMOTE_TF_DIR}'/*-target_files.zip 2>/dev/null | head -n 1" || true)"
-            [ -n "$LATEST_REMOTE" ] || die "No target_files found in ${RECASAOS_HOST}:${REMOTE_TF_DIR}"
+            [ -n "$LATEST_REMOTE" ] || handle_missing_base "No target_files found in ${RECASAOS_HOST}:${REMOTE_TF_DIR}"
             rsync -ah --partial --info=progress2 "${RECASAOS_HOST}:${LATEST_REMOTE}" "${PULL_DEST}/"
             ;;
 
         local)
-            die "No local hot cache found in ${PULL_DEST} and ARCHIVE_MODE=local has no remote."
+            handle_missing_base "No local hot cache found in ${PULL_DEST} and ARCHIVE_MODE=local has no remote."
             ;;
 
         *)
@@ -632,8 +679,7 @@ if [ "$MODE" = "pull" ]; then
 
     PULLED="$(find "$PULL_DEST" -maxdepth 1 -type f -name '*-target_files.zip' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
     [ -n "$PULLED" ] || die "Pull completed but no target_files.zip found in ${PULL_DEST}"
-    log "Ready! Run your delta build with:"
-    echo "  ./rom-build.sh ${DEVICE} --delta \"${PULLED}\""
+    emit_pulled_path "$PULLED"
     exit 0
 fi
 
