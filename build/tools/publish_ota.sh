@@ -4,17 +4,19 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Full-automation PredatorOS OTA archive & publish helper for build servers:
-#   - Maintains a local hot cache (~/predator/ota_base/<device>/) so daily
-#     --delta builds never re-download target_files.
-#   - Compresses target_files.zip with zstd (-T0 -3) (~11 GB -> ~5.5 GB) so it
-#     fits safely under SourceForge's 10 GB single-file mirror limit.
+#   - Maintains a local hot cache (~/predator/ota_base/<device>/) via hardlink
+#     (0 extra disk space on same filesystem) so daily --delta builds never
+#     re-download target_files.
 #   - Default mode (ARCHIVE_MODE="sourceforge"):
 #       * Full OTA (4.8 GB)           -> SourceForge /files/<device>/
-#       * target_files.zip.zst (5.5G) -> SourceForge /files/target_files/<device>/
-#         (with automatic per-device retention + public --pull-base on any server)
+#       * target_files.zip (any size) -> SourceForge /files/target_files/<device>/
+#         Automatically splits files > 9.5 GB into 4 GB chunks (.part00, .part01, ...)
+#         plus a SHA-256 .meta manifest so they stay safely below SourceForge's
+#         10 GB per-file mirror limit. --pull-base automatically downloads all
+#         chunks, reassembles, and verifies SHA-256!
 #       * Delta OTA (<= 1950 MiB)     -> GitHub Releases (PredatorOS/OTA)
-#         (automatically falls back to SourceForge /files/<device>/ if > 1950 MiB,
-#          matching gen_ota_json.py!)
+#         Automatically falls back to SourceForge /files/<device>/ if > 1950 MiB,
+#         matching gen_ota_json.py.
 #   - Also supports gdrive-relay, rclone-direct, ssh, and local archive modes.
 
 set -euo pipefail
@@ -23,9 +25,10 @@ CONFIG_FILE="${PREDATOR_PUBLISH_CONFIG:-$HOME/.predator-publish.env}"
 
 # Safe ceilings matching gen_ota_json.py & SourceForge FRS documentation:
 # - GitHub Releases hard limit is 2 GiB (2,147,483,648 B); use 1950 MiB margin.
-# - SourceForge mirror replication hard limit is 10 GB per file.
-GH_MAX_DELTA_BYTES=$((1950 * 1024 * 1024))
-SF_MAX_FILE_BYTES=$((9800 * 1000 * 1000))
+# - SourceForge mirror replication hard limit is 10 GB per file; split above 9.5 GB.
+GH_MAX_DELTA_BYTES="${GH_MAX_DELTA_BYTES:-$((1950 * 1024 * 1024))}"
+SF_MAX_FILE_BYTES="${SF_MAX_FILE_BYTES:-$((9500 * 1000 * 1000))}"
+SF_CHUNK_SIZE="${SF_CHUNK_SIZE:-4000M}"
 
 usage() {
     cat <<'EOF'
@@ -39,14 +42,14 @@ Usage:
   publish_ota.sh --pull-base <device> [dest_dir]
       Ensure the newest target_files.zip for <device> is ready locally for
       --delta builds (uses local hot cache if present; otherwise pulls from
-      SourceForge / configured archive backend and decompresses .zst).
+      SourceForge / configured archive backend, reassembles chunks, and
+      verifies SHA-256).
 
 Options:
   --zip <path>          Specific full OTA zip (default: newest PredatorOS-*-<device>.zip)
   --dir <path>          Build root directory (default: current directory)
   --mode <mode>         Override ARCHIVE_MODE: sourceforge | gdrive-relay | rclone-direct | ssh | local
   --keep <N>            Retention count per device for target_files (default: KEEP_BUILDS or 2)
-  --no-zstd             Do not compress target_files.zip with zstd before archiving
   --skip-target         Do not archive target_files.zip
   --skip-full           Do not publish/archive full OTA zip
   --force-remote        With --pull-base, ignore local hot cache and pull from remote
@@ -68,19 +71,17 @@ write_starter_config() {
 
 # Archive backend for target_files:
 #   sourceforge   : (Default, Rp 0 unlimited, multi-maintainer) SourceForge /files/target_files/<device>/
+#                   Auto-splits > 9.5 GB into 4 GB chunks + SHA-256 manifest (.meta)
 #   gdrive-relay  : Google Drive 15 GB relay -> Proxmox ReCasaOS 450 GB auto-drain
 #   rclone-direct : Store directly in Google One (100 GB+) or Cloudflare R2 via rclone
 #   ssh           : Direct rsync over SSH to ReCasaOS VM
 #   local         : Local hot cache only (no remote target_files backup)
 ARCHIVE_MODE="sourceforge"
 
-# Local hot cache on this build server (keeps 1 latest base per device -> 0s download for daily delta)
+# Local hot cache on this build server (hardlinks newest base -> 0 extra GB, 0s daily delta)
 LOCAL_BASE_DIR="$HOME/predator/ota_base"
 
-# Compress target_files.zip with zstd (-T0 -3) (~11 GB -> ~5.5 GB, required for SourceForge 10 GB limit)
-USE_ZSTD=1
-
-# Keep newest N archived target_files per device (0 = keep all)
+# Keep newest N archived target_files builds per device (0 = keep all)
 KEEP_BUILDS=2
 
 # --- SourceForge FRS Settings (Full OTA + target_files + oversized Delta fallback) ---
@@ -170,7 +171,7 @@ sf_ensure_dir() {
     fi
 }
 
-sf_upload_file() {
+sf_upload_raw() {
     local local_file="$1"
     local rel_dir="$2"
     [ -n "$SF_USER" ] || die "SF_USER is empty; set SF_USER in $CONFIG_FILE"
@@ -178,11 +179,74 @@ sf_upload_file() {
         local sz
         sz="$(file_size_bytes "$local_file")"
         if [ "$sz" -gt "$SF_MAX_FILE_BYTES" ]; then
-            die "$(basename "$local_file") is ${sz} bytes (>10 GB SourceForge mirror limit!). Enable USE_ZSTD=1 and install zstd so target_files compresses to ~5.5 GB."
+            die "$(basename "$local_file") is ${sz} bytes (>9.5 GB SourceForge mirror limit!)."
         fi
     fi
     sf_ensure_dir "$rel_dir"
     run_cmd rsync -avP --partial -e ssh "$local_file" \
+        "${SF_USER}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/${rel_dir}/"
+}
+
+sf_upload_target_files() {
+    local tf_file="$1"
+    local rel_dir="target_files/${DEVICE}"
+    local tf_name
+    tf_name="$(basename "$tf_file")"
+    local tf_size
+    tf_size="$(file_size_bytes "$tf_file")"
+
+    sf_ensure_dir "$rel_dir"
+
+    if [ "$DRY_RUN" = "1" ]; then
+        if [ "$tf_size" -gt "$SF_MAX_FILE_BYTES" ]; then
+            log "${tf_name} ($(du -h "$tf_file" | cut -f1)) > 9.5 GB SourceForge limit -> would split into ${SF_CHUNK_SIZE} parts"
+            echo "[dry-run] split -b ${SF_CHUNK_SIZE} -d -a 2 ${tf_file} <stage>/${tf_name}.part"
+            echo "[dry-run] rsync -avP --partial -e ssh <stage>/${tf_name}.part* ${SF_USER}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/${rel_dir}/"
+        else
+            log "Uploading ${tf_name} -> SourceForge (${rel_dir}/)..."
+            sf_upload_raw "$tf_file" "$rel_dir"
+        fi
+        echo "[dry-run] rsync -avP --partial -e ssh <stage>/${tf_name}.meta ${SF_USER}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/${rel_dir}/"
+        return 0
+    fi
+
+    mkdir -p "${LOCAL_BASE_DIR}/${DEVICE}"
+    local tmp_stage
+    tmp_stage="$(mktemp -d "${LOCAL_BASE_DIR}/${DEVICE}/.sf_stage.XXXXXX")"
+    trap 'rm -rf "$tmp_stage"' RETURN
+
+    log "Computing SHA-256 for ${tf_name}..."
+    local tf_sha
+    tf_sha="$(sha256sum "$tf_file" | awk '{print $1}')"
+
+    local part_names=()
+    if [ "$tf_size" -gt "$SF_MAX_FILE_BYTES" ]; then
+        log "${tf_name} ($(du -h "$tf_file" | cut -f1)) > 9.5 GB SourceForge limit -> splitting into ${SF_CHUNK_SIZE} parts..."
+        split -b "$SF_CHUNK_SIZE" -d -a 2 -- "$tf_file" "${tmp_stage}/${tf_name}.part"
+        local part
+        for part in "${tmp_stage}/${tf_name}".part*; do
+            part_names+=("$(basename "$part")")
+            log "Uploading $(basename "$part") ($(du -h "$part" | cut -f1)) -> SourceForge (${rel_dir}/)..."
+            rsync -avP --partial -e ssh "$part" \
+                "${SF_USER}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/${rel_dir}/"
+            rm -f -- "$part"
+        done
+    else
+        part_names=("$tf_name")
+        log "Uploading ${tf_name} -> SourceForge (${rel_dir}/)..."
+        sf_upload_raw "$tf_file" "$rel_dir"
+    fi
+
+    local meta_file="${tmp_stage}/${tf_name}.meta"
+    {
+        echo "filename=${tf_name}"
+        echo "sha256=${tf_sha}"
+        echo "size=${tf_size}"
+        echo "parts=${part_names[*]}"
+    } > "$meta_file"
+
+    log "Uploading manifest ${tf_name}.meta -> SourceForge (${rel_dir}/)..."
+    rsync -avP --partial -e ssh "$meta_file" \
         "${SF_USER}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/${rel_dir}/"
 }
 
@@ -193,28 +257,37 @@ sf_prune_target_files() {
     [ -n "$SF_USER" ] || return 0
     log "Enforcing retention on SourceForge (${rel_dir}, keep newest ${KEEP_BUILDS})..."
     if [ "$DRY_RUN" = "1" ]; then
-        echo "[dry-run] sftp ls -1t ${remote_dir} and remove target_files older than ${KEEP_BUILDS}"
+        echo "[dry-run] sftp ls -1t ${remote_dir} and remove builds older than ${KEEP_BUILDS}"
         return 0
     fi
-    local listing
-    listing="$(printf 'ls -1t %s\n' "$remote_dir" | sftp -q -b - "${SF_USER}@frs.sourceforge.net" 2>/dev/null \
-        | grep -E 'target_files\.zip(\.zst)?$' || true)"
+    local all_files
+    all_files="$(printf 'ls -1t %s\n' "$remote_dir" | sftp -q -b - "${SF_USER}@frs.sourceforge.net" 2>/dev/null \
+        | grep -E 'target_files\.zip' || true)"
+    local metas
+    metas="$(printf '%s\n' "$all_files" | grep -E '\.meta$' || true)"
     local count=0
     local rm_batch=""
-    while IFS= read -r entry; do
-        [ -n "$entry" ] || continue
+    while IFS= read -r meta_path; do
+        [ -n "$meta_path" ] || continue
         count=$((count + 1))
         if [ "$count" -gt "$KEEP_BUILDS" ]; then
-            echo "  pruning $(basename "$entry")"
-            rm_batch+="rm ${entry}"$'\n'
+            local base_prefix="${meta_path%.meta}"
+            echo "  pruning $(basename "$base_prefix") (+ chunks/meta)"
+            while IFS= read -r candidate; do
+                case "$candidate" in
+                    "$base_prefix"|"$base_prefix.meta"|"$base_prefix.part"*)
+                        rm_batch+="rm ${candidate}"$'\n'
+                        ;;
+                esac
+            done <<< "$all_files"
         fi
-    done <<< "$listing"
+    done <<< "$metas"
     if [ -n "$rm_batch" ]; then
         printf '%s' "$rm_batch" | sftp -q -b - "${SF_USER}@frs.sourceforge.net" >/dev/null 2>&1 || true
     fi
 }
 
-sf_find_latest_rss_url() {
+sf_find_latest_rss() {
     local project="$1"
     local device="$2"
     local rss_url="https://sourceforge.net/projects/${project}/rss?path=/target_files/${device}"
@@ -228,42 +301,40 @@ try:
 except Exception:
     sys.exit(0)
 root = ET.fromstring(xml_data)
+items = []
 for item in root.findall("./channel/item"):
     link = (item.findtext("link") or "").strip()
     title = (item.findtext("title") or "").strip()
-    if title.endswith("-target_files.zip.zst") or title.endswith("-target_files.zip"):
-        print(f"{title.rsplit('/', 1)[-1]}\t{link}")
+    name = title.rsplit("/", 1)[-1]
+    items.append((name, link))
+# Prefer .meta manifest (uploaded last, supports multi-part & SHA-256 verification)
+for name, link in items:
+    if name.endswith("-target_files.zip.meta"):
+        print(f"meta\t{name}\t{link}")
+        sys.exit(0)
+# Fallback to legacy single-file zip
+for name, link in items:
+    if name.endswith("-target_files.zip"):
+        print(f"single\t{name}\t{link}")
         sys.exit(0)
 PY
 }
 
-find_zstd() {
-    if command -v zstd >/dev/null 2>&1; then
-        command -v zstd
-    elif [ -x "$HOME/.local/bin/zstd" ]; then
-        echo "$HOME/.local/bin/zstd"
-    elif [ -x "./out/host/linux-x86/bin/zstd" ]; then
-        echo "./out/host/linux-x86/bin/zstd"
-    else
-        return 1
-    fi
-}
-
-decompress_if_zst() {
-    local archive="$1"
-    if [[ "$archive" == *.zst ]]; then
-        local zstd_bin
-        zstd_bin="$(find_zstd)" || die "File is zstd-compressed ($archive) but 'zstd' is not installed."
-        local out_zip="${archive%.zst}"
-        if [ -f "$out_zip" ]; then
-            log "Using already-extracted base: ${out_zip}"
+sf_download_part() {
+    local rel_dir="$1"
+    local filename="$2"
+    local dest_path="$3"
+    local url="https://sourceforge.net/projects/${SF_PROJECT}/files/${rel_dir}/${filename}/download"
+    log "Downloading ${filename} from SourceForge CDN..."
+    if ! curl -fSL -C - "$url" -o "$dest_path"; then
+        if [ -n "$SF_USER" ]; then
+            warn "CDN download failed for ${filename}; retrying directly via rsync from frs.sourceforge.net..."
+            rsync -avP --partial -e ssh \
+                "${SF_USER}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/${rel_dir}/${filename}" \
+                "$dest_path"
         else
-            log "Decompressing $(basename "$archive") -> $(basename "$out_zip")..."
-            run_cmd "$zstd_bin" -d -T0 -f "$archive" -o "$out_zip"
+            die "Failed to download ${url}"
         fi
-        printf '%s\n' "$out_zip"
-    else
-        printf '%s\n' "$archive"
     fi
 }
 
@@ -275,7 +346,6 @@ fi
 
 ARCHIVE_MODE="${ARCHIVE_MODE:-sourceforge}"
 LOCAL_BASE_DIR="${LOCAL_BASE_DIR:-$HOME/predator/ota_base}"
-USE_ZSTD="${USE_ZSTD:-1}"
 KEEP_BUILDS="${KEEP_BUILDS:-2}"
 PUBLISH_FULL_SF="${PUBLISH_FULL_SF:-1}"
 SF_USER="${SF_USER:-}"
@@ -354,10 +424,6 @@ while [ $# -gt 0 ]; do
             KEEP_BUILDS="$1"
             shift
             ;;
-        --no-zstd)
-            USE_ZSTD=0
-            shift
-            ;;
         --skip-target)
             SKIP_TARGET=1
             shift
@@ -422,40 +488,82 @@ if [ "$MODE" = "pull" ]; then
 
     # 1. Instant local hot cache hit (unless --force-remote)
     if [ "$FORCE_REMOTE" = "0" ]; then
-        LOCAL_HIT="$(find "$PULL_DEST" -maxdepth 1 -type f \( -name '*-target_files.zip' -o -name '*-target_files.zip.zst' \) -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+        LOCAL_HIT="$(find "$PULL_DEST" -maxdepth 1 -type f -name '*-target_files.zip' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
         if [ -n "$LOCAL_HIT" ]; then
             log "Local hot cache hit: ${LOCAL_HIT}"
-            READY_ZIP="$(decompress_if_zst "$LOCAL_HIT")"
             log "Ready! Run your delta build with:"
-            echo "  ./rom-build.sh ${DEVICE} --delta \"${READY_ZIP}\""
+            echo "  ./rom-build.sh ${DEVICE} --delta \"${LOCAL_HIT}\""
             exit 0
         fi
     fi
 
     case "$ARCHIVE_MODE" in
         sourceforge)
-            log "Looking up latest archived target_files for ${DEVICE} on SourceForge (${SF_PROJECT}/target_files/${DEVICE})..."
+            REL_DIR="target_files/${DEVICE}"
+            log "Looking up latest archived target_files for ${DEVICE} on SourceForge (${SF_PROJECT}/${REL_DIR})..."
             if [ "$DRY_RUN" = "1" ]; then
-                echo "[dry-run] query https://sourceforge.net/projects/${SF_PROJECT}/rss?path=/target_files/${DEVICE}"
-                echo "[dry-run] curl -fSL -C - <url> -o ${PULL_DEST}/<filename>"
+                echo "[dry-run] query https://sourceforge.net/projects/${SF_PROJECT}/rss?path=/${REL_DIR}"
+                echo "[dry-run] download .meta + parts -> reassemble -> verify sha256 -> ${PULL_DEST}/<filename>"
                 exit 0
             fi
-            SF_ENTRY="$(sf_find_latest_rss_url "$SF_PROJECT" "$DEVICE" || true)"
+            SF_ENTRY="$(sf_find_latest_rss "$SF_PROJECT" "$DEVICE" || true)"
+            META_TMP="${PULL_DEST}/.latest.meta"
+            rm -f "$META_TMP"
+
             if [ -n "$SF_ENTRY" ]; then
-                SF_NAME="$(printf '%s' "$SF_ENTRY" | cut -f1)"
-                SF_URL="$(printf '%s' "$SF_ENTRY" | cut -f2)"
-                log "Downloading ${SF_NAME} from SourceForge CDN -> ${PULL_DEST}/${SF_NAME}"
-                curl -fSL -C - "$SF_URL" -o "${PULL_DEST}/${SF_NAME}"
+                ENTRY_KIND="$(printf '%s' "$SF_ENTRY" | cut -f1)"
+                ENTRY_NAME="$(printf '%s' "$SF_ENTRY" | cut -f2)"
+                ENTRY_URL="$(printf '%s' "$SF_ENTRY" | cut -f3)"
+                if [ "$ENTRY_KIND" = "meta" ]; then
+                    curl -fSL "$ENTRY_URL" -o "$META_TMP"
+                else
+                    log "Downloading legacy single-file ${ENTRY_NAME}..."
+                    curl -fSL -C - "$ENTRY_URL" -o "${PULL_DEST}/${ENTRY_NAME}"
+                fi
             elif [ -n "$SF_USER" ]; then
-                warn "RSS feed returned no entry yet; falling back to SFTP/rsync on frs.sourceforge.net..."
-                REMOTE_DIR="/home/frs/project/${SF_PROJECT}/target_files/${DEVICE}"
-                LATEST_SF="$(printf 'ls -1t %s\n' "$REMOTE_DIR" | sftp -q -b - "${SF_USER}@frs.sourceforge.net" 2>/dev/null \
-                    | grep -E 'target_files\.zip(\.zst)?$' | head -n 1 || true)"
-                [ -n "$LATEST_SF" ] || die "No target_files found in SourceForge ${REMOTE_DIR}"
-                log "Pulling $(basename "$LATEST_SF") via rsync..."
-                rsync -avP --partial -e ssh "${SF_USER}@frs.sourceforge.net:${LATEST_SF}" "${PULL_DEST}/"
+                warn "RSS feed returned no entry yet; falling back to SFTP on frs.sourceforge.net..."
+                REMOTE_DIR="/home/frs/project/${SF_PROJECT}/${REL_DIR}"
+                LATEST_META="$(printf 'ls -1t %s\n' "$REMOTE_DIR" | sftp -q -b - "${SF_USER}@frs.sourceforge.net" 2>/dev/null \
+                    | grep -E 'target_files\.zip\.meta$' | head -n 1 || true)"
+                [ -n "$LATEST_META" ] || die "No target_files manifest found in SourceForge ${REMOTE_DIR}"
+                rsync -avP -e ssh "${SF_USER}@frs.sourceforge.net:${LATEST_META}" "$META_TMP"
             else
-                die "No target_files found in SourceForge RSS for ${SF_PROJECT}/target_files/${DEVICE} (and SF_USER is unset for SFTP fallback)."
+                die "No target_files found in SourceForge RSS for ${SF_PROJECT}/${REL_DIR} (and SF_USER is unset for SFTP fallback)."
+            fi
+
+            if [ -f "$META_TMP" ]; then
+                META_FILENAME="$(grep '^filename=' "$META_TMP" | cut -d= -f2-)"
+                META_SHA256="$(grep '^sha256=' "$META_TMP" | cut -d= -f2-)"
+                META_PARTS="$(grep '^parts=' "$META_TMP" | cut -d= -f2-)"
+                rm -f "$META_TMP"
+                [ -n "$META_FILENAME" ] && [ -n "$META_PARTS" ] || die "Malformed .meta manifest"
+
+                read -r -a PART_ARR <<< "$META_PARTS"
+                OUT_ZIP="${PULL_DEST}/${META_FILENAME}"
+                if [ "${#PART_ARR[@]}" -eq 1 ] && [ "${PART_ARR[0]}" = "$META_FILENAME" ]; then
+                    sf_download_part "$REL_DIR" "$META_FILENAME" "$OUT_ZIP"
+                else
+                    PART_LOCAL_PATHS=()
+                    for p in "${PART_ARR[@]}"; do
+                        local_p="${PULL_DEST}/${p}"
+                        sf_download_part "$REL_DIR" "$p" "$local_p"
+                        PART_LOCAL_PATHS+=("$local_p")
+                    done
+                    log "Reassembling ${#PART_LOCAL_PATHS[@]} chunks -> ${OUT_ZIP}..."
+                    cat "${PART_LOCAL_PATHS[@]}" > "${OUT_ZIP}.tmp"
+                    mv -f "${OUT_ZIP}.tmp" "$OUT_ZIP"
+                    rm -f -- "${PART_LOCAL_PATHS[@]}"
+                fi
+
+                if [ -n "$META_SHA256" ]; then
+                    log "Verifying SHA-256 of ${META_FILENAME}..."
+                    ACTUAL_SHA="$(sha256sum "$OUT_ZIP" | awk '{print $1}')"
+                    if [ "$ACTUAL_SHA" != "$META_SHA256" ]; then
+                        rm -f "$OUT_ZIP"
+                        die "SHA-256 mismatch! Expected ${META_SHA256}, got ${ACTUAL_SHA}"
+                    fi
+                    log "SHA-256 verified OK!"
+                fi
             fi
             ;;
 
@@ -471,7 +579,6 @@ if [ "$MODE" = "pull" ]; then
                 exit 0
             fi
             printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | "$RCLONE_BIN" rcat "$REQ_PATH"
-            log "Request sent (${REQ_PATH}). Waiting for Proxmox worker..."
             WAITED=0
             while true; do
                 if "$RCLONE_BIN" lsf "${READY_DIR}" 2>/dev/null | grep -qx '\.ready'; then
@@ -485,7 +592,6 @@ if [ "$MODE" = "pull" ]; then
                 printf '  waiting... (%ds)\r' "$WAITED"
             done
             printf '\n'
-            log "Moving from Google Drive -> ${PULL_DEST}/ (empties GDrive)..."
             "$RCLONE_BIN" move --progress --transfers 4 --drive-chunk-size "$RCLONE_CHUNK_SIZE" \
                 --drive-use-trash=false --exclude '.ready' "${READY_DIR}/" "${PULL_DEST}/"
             "$RCLONE_BIN" deletefile --drive-use-trash=false "${READY_DIR}/.ready" 2>/dev/null || true
@@ -494,28 +600,24 @@ if [ "$MODE" = "pull" ]; then
         rclone-direct)
             RCLONE_BIN="$(find_rclone)"
             REMOTE_DIR="${RCLONE_REMOTE}/target_files/${DEVICE}"
-            log "Finding newest target_files in ${REMOTE_DIR}..."
             if [ "$DRY_RUN" = "1" ]; then
                 echo "[dry-run] ${RCLONE_BIN} copy --progress ${REMOTE_DIR}/<latest> ${PULL_DEST}/"
                 exit 0
             fi
             LATEST_NAME="$("$RCLONE_BIN" lsf --format "tp" --files-only "${REMOTE_DIR}" 2>/dev/null | sort -r | head -n 1 | cut -d';' -f2- || true)"
             [ -n "$LATEST_NAME" ] || die "No target_files found in ${REMOTE_DIR}"
-            log "Downloading ${LATEST_NAME} -> ${PULL_DEST}/"
             "$RCLONE_BIN" copy --progress --drive-chunk-size "$RCLONE_CHUNK_SIZE" \
                 "${REMOTE_DIR}/${LATEST_NAME}" "${PULL_DEST}/"
             ;;
 
         ssh)
             REMOTE_TF_DIR="${RECASAOS_BASE}/target_files/${DEVICE}"
-            log "Finding newest target_files on ${RECASAOS_HOST}:${REMOTE_TF_DIR}..."
             if [ "$DRY_RUN" = "1" ]; then
-                echo "[dry-run] ssh ${RECASAOS_HOST} ls -1t ${REMOTE_TF_DIR}/*-target_files.zip* | head -n 1"
+                echo "[dry-run] ssh ${RECASAOS_HOST} ls -1t ${REMOTE_TF_DIR}/*-target_files.zip | head -n 1"
                 exit 0
             fi
-            LATEST_REMOTE="$(ssh "$RECASAOS_HOST" "ls -1t '${REMOTE_TF_DIR}'/*-target_files.zip* 2>/dev/null | head -n 1" || true)"
+            LATEST_REMOTE="$(ssh "$RECASAOS_HOST" "ls -1t '${REMOTE_TF_DIR}'/*-target_files.zip 2>/dev/null | head -n 1" || true)"
             [ -n "$LATEST_REMOTE" ] || die "No target_files found in ${RECASAOS_HOST}:${REMOTE_TF_DIR}"
-            log "Pulling $(basename "$LATEST_REMOTE") -> ${PULL_DEST}/"
             rsync -ah --partial --info=progress2 "${RECASAOS_HOST}:${LATEST_REMOTE}" "${PULL_DEST}/"
             ;;
 
@@ -528,11 +630,10 @@ if [ "$MODE" = "pull" ]; then
             ;;
     esac
 
-    PULLED="$(find "$PULL_DEST" -maxdepth 1 -type f \( -name '*-target_files.zip' -o -name '*-target_files.zip.zst' \) -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
-    [ -n "$PULLED" ] || die "Pull completed but no target_files archive found in ${PULL_DEST}"
-    READY_ZIP="$(decompress_if_zst "$PULLED")"
+    PULLED="$(find "$PULL_DEST" -maxdepth 1 -type f -name '*-target_files.zip' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+    [ -n "$PULLED" ] || die "Pull completed but no target_files.zip found in ${PULL_DEST}"
     log "Ready! Run your delta build with:"
-    echo "  ./rom-build.sh ${DEVICE} --delta \"${READY_ZIP}\""
+    echo "  ./rom-build.sh ${DEVICE} --delta \"${PULLED}\""
     exit 0
 fi
 
@@ -571,30 +672,21 @@ echo "  Full OTA     : ${FULL_ZIP} ($(du -h "$FULL_ZIP" | cut -f1))"
 [ -n "$TARGET_FILES_ZIP" ] && echo "  target_files : ${TARGET_FILES_ZIP} ($(du -h "$TARGET_FILES_ZIP" | cut -f1))"
 [ -n "$OTA_JSON" ]         && echo "  OTA JSON     : ${OTA_JSON}"
 
-# 1. Update local hot cache (compress with zstd if enabled & available, keep newest 1 locally)
+# 1. Update local hot cache via hardlink (0 extra disk space on same FS, falls back to cp)
 TARGET_ARCHIVE_FILE=""
 if [ "$SKIP_TARGET" = "0" ] && [ -n "$TARGET_FILES_ZIP" ]; then
     HOT_DIR="${LOCAL_BASE_DIR}/${DEVICE}"
     run_cmd mkdir -p "$HOT_DIR"
-    if [ "$USE_ZSTD" = "1" ] && ZSTD_BIN="$(find_zstd)"; then
-        TARGET_ARCHIVE_FILE="${HOT_DIR}/$(basename "$TARGET_FILES_ZIP").zst"
-        log "Compressing target_files with zstd (-T0 -3) -> ${TARGET_ARCHIVE_FILE}..."
-        run_cmd "$ZSTD_BIN" -T0 -3 -f "$TARGET_FILES_ZIP" -o "$TARGET_ARCHIVE_FILE"
-        if [ "$DRY_RUN" = "0" ] && [ -f "$TARGET_ARCHIVE_FILE" ]; then
-            log "Compressed target_files size: $(du -h "$TARGET_ARCHIVE_FILE" | cut -f1)"
-        fi
-    else
-        if [ "$ARCHIVE_MODE" = "sourceforge" ]; then
-            warn "zstd not found; raw target_files.zip will fail SourceForge if >10 GB!"
-        fi
-        TARGET_ARCHIVE_FILE="${HOT_DIR}/$(basename "$TARGET_FILES_ZIP")"
-        log "Updating local hot cache -> ${TARGET_ARCHIVE_FILE}"
-        run_cmd cp -f "$TARGET_FILES_ZIP" "$TARGET_ARCHIVE_FILE"
-    fi
-    if [ "$DRY_RUN" = "0" ]; then
-        find "$HOT_DIR" -maxdepth 1 -type f \( -name '*-target_files.zip' -o -name '*-target_files.zip.zst' \) ! -path "$TARGET_ARCHIVE_FILE" -delete
-    else
+    HOT_TARGET="${HOT_DIR}/$(basename "$TARGET_FILES_ZIP")"
+    log "Updating local hot cache -> ${HOT_TARGET}"
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[dry-run] ln -f ${TARGET_FILES_ZIP} ${HOT_TARGET} || cp -f ..."
         echo "[dry-run] prune older local hot-cache target_files in ${HOT_DIR}"
+        TARGET_ARCHIVE_FILE="$TARGET_FILES_ZIP"
+    else
+        ln -f "$TARGET_FILES_ZIP" "$HOT_TARGET" 2>/dev/null || cp -f "$TARGET_FILES_ZIP" "$HOT_TARGET"
+        find "$HOT_DIR" -maxdepth 1 -type f \( -name '*-target_files.zip' -o -name '*-target_files.zip.zst' \) ! -path "$HOT_TARGET" -delete
+        TARGET_ARCHIVE_FILE="$HOT_TARGET"
     fi
 fi
 
@@ -602,8 +694,7 @@ fi
 case "$ARCHIVE_MODE" in
     sourceforge)
         if [ -n "$TARGET_ARCHIVE_FILE" ]; then
-            log "Uploading target_files -> SourceForge (${SF_PROJECT}/files/target_files/${DEVICE}/)..."
-            sf_upload_file "$TARGET_ARCHIVE_FILE" "target_files/${DEVICE}"
+            sf_upload_target_files "$TARGET_ARCHIVE_FILE"
             sf_prune_target_files
         fi
         ;;
@@ -647,10 +738,8 @@ case "$ARCHIVE_MODE" in
     ssh)
         REMOTE_TF_DIR="${RECASAOS_BASE}/target_files/${DEVICE}"
         REMOTE_OTA_DIR="${RECASAOS_BASE}/ota/${DEVICE}"
-        log "Ensuring remote directories on ${RECASAOS_HOST}..."
         run_cmd ssh "$RECASAOS_HOST" "mkdir -p '${REMOTE_TF_DIR}' '${REMOTE_OTA_DIR}'"
         if [ -n "$TARGET_ARCHIVE_FILE" ]; then
-            log "Archiving target_files -> ${RECASAOS_HOST}:${REMOTE_TF_DIR}/"
             run_cmd rsync -ah --partial --info=progress2 "$TARGET_ARCHIVE_FILE" "${RECASAOS_HOST}:${REMOTE_TF_DIR}/"
         fi
         OTA_FILES=()
@@ -658,7 +747,6 @@ case "$ARCHIVE_MODE" in
         [ -n "$DELTA_ZIP" ] && OTA_FILES+=("$DELTA_ZIP")
         [ -n "$OTA_JSON" ] && OTA_FILES+=("$OTA_JSON")
         if [ "${#OTA_FILES[@]}" -gt 0 ]; then
-            log "Archiving OTA outputs -> ${RECASAOS_HOST}:${REMOTE_OTA_DIR}/"
             run_cmd rsync -ah --partial --info=progress2 "${OTA_FILES[@]}" "${RECASAOS_HOST}:${REMOTE_OTA_DIR}/"
         fi
         ;;
@@ -676,7 +764,7 @@ esac
 if [ "$SKIP_FULL" = "0" ]; then
     if [ "$PUBLISH_FULL_SF" = "1" ]; then
         log "Publishing full OTA -> SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
-        sf_upload_file "$FULL_ZIP" "${DEVICE}"
+        sf_upload_raw "$FULL_ZIP" "${DEVICE}"
     fi
     if [ "$PUBLISH_R2" = "1" ]; then
         RCLONE_BIN="$(find_rclone)"
@@ -706,11 +794,11 @@ if [ -n "$DELTA_ZIP" ]; then
         else
             warn "Delta OTA ($(du -h "$DELTA_ZIP" | cut -f1), ${DELTA_BYTES} B) exceeds GitHub 2 GiB limit!"
             warn "Automatically falling back to SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
-            sf_upload_file "$DELTA_ZIP" "${DEVICE}"
+            sf_upload_raw "$DELTA_ZIP" "${DEVICE}"
         fi
     elif [ "$PUBLISH_FULL_SF" = "1" ]; then
         log "Publishing delta OTA -> SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
-        sf_upload_file "$DELTA_ZIP" "${DEVICE}"
+        sf_upload_raw "$DELTA_ZIP" "${DEVICE}"
     fi
 
     if [ "$PUBLISH_R2" = "1" ]; then
