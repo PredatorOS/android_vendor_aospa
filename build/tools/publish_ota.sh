@@ -52,11 +52,14 @@ Options:
   --keep <N>            Retention count per device for target_files (default: KEEP_BUILDS or 2)
   --skip-target         Do not archive target_files.zip
   --skip-full           Do not publish/archive full OTA zip
+  --skip-delta          Do not publish delta OTA zip
+  --skip-ota-json       Do not auto-commit <device>.json to PredatorOS/OTA
   --force-remote        With --pull-base, ignore local hot cache and pull from remote
   --print-path          With --pull-base, print only the resolved target_files.zip path to stdout
   --allow-missing       With --pull-base, exit 0 with empty output if no previous build exists yet
   --publish-delta-gh    Upload delta zip to GitHub Releases (auto-fallback to SF if > 1950 MiB)
   --publish-full-sf     Upload full zip to SourceForge FRS
+  --publish-ota-json    Auto-commit <device>.json to PredatorOS/OTA after uploads succeed
   --publish-r2          Upload full + delta zips to Cloudflare R2 via rclone
   --dry-run             Print actions without transferring or deleting files
   -h, --help            Show this help
@@ -92,9 +95,11 @@ PUBLISH_FULL_SF=1
 SF_USER=""
 SF_PROJECT="predatoros"
 
-# --- GitHub Releases Settings (Delta / Patch OTA <= 1950 MiB; auto-fallback to SF if larger) ---
+# --- GitHub Settings (Delta OTA <= 1950 MiB + auto-commit <device>.json to OTA repo) ---
 PUBLISH_DELTA_GH=1
+PUBLISH_OTA_JSON=1
 GH_OTA_REPO="PredatorOS/OTA"
+GH_OTA_BRANCH="main"
 GH_OTA_TAG=""  # Auto-detected from zip version (e.g. 1.0) when empty
 
 # --- Optional: Cloudflare R2 / rclone / SSH settings ---
@@ -353,6 +358,79 @@ sf_download_part() {
     fi
 }
 
+gh_publish_ota_json() {
+    local ota_json_file="$1"
+    [ -f "$ota_json_file" ] || {
+        warn "OTA JSON not found (${ota_json_file}); skipping auto-commit."
+        return 0
+    }
+    command -v gh >/dev/null 2>&1 || die "gh CLI not found; install GitHub CLI to auto-commit ${DEVICE}.json to ${GH_OTA_REPO}"
+
+    python3 -m json.tool "$ota_json_file" >/dev/null 2>&1 || die "Invalid JSON in ${ota_json_file}; refusing to commit."
+
+    local build_label="${BASE_NAME%.zip}"
+    local commit_msg="OTA: Update ${DEVICE} to ${build_label}"
+    if [ -n "$DELTA_ZIP" ]; then
+        commit_msg+=" (Full + Delta)"
+    fi
+
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[dry-run] gh api -X PUT repos/${GH_OTA_REPO}/contents/${DEVICE}.json -f branch=${GH_OTA_BRANCH} -f message=\"${commit_msg}\" (from ${ota_json_file})"
+        return 0
+    fi
+
+    local local_b64
+    local_b64="$(python3 -c 'import base64, sys; print(base64.b64encode(open(sys.argv[1], "rb").read()).decode("ascii"))' "$ota_json_file")"
+
+    local existing_json existing_sha is_same
+    existing_json="$(gh api "repos/${GH_OTA_REPO}/contents/${DEVICE}.json?ref=${GH_OTA_BRANCH}" 2>/dev/null || true)"
+    existing_sha=""
+    is_same="0"
+    if [ -n "$existing_json" ]; then
+        {
+            IFS= read -r existing_sha || true
+            IFS= read -r is_same || true
+        } < <(python3 -c '
+import json, sys
+local_b64 = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    print("")
+    print("0")
+    sys.exit(0)
+sha = data.get("sha") or ""
+remote_b64 = "".join((data.get("content") or "").split())
+same = "1" if (sha and remote_b64 == local_b64) else "0"
+print(sha)
+print(same)
+' "$local_b64" <<< "$existing_json")
+    fi
+
+    if [ "$is_same" = "1" ]; then
+        log "${DEVICE}.json is already up-to-date on ${GH_OTA_REPO} (${GH_OTA_BRANCH}); skipping commit."
+        return 0
+    fi
+
+    log "Committing ${DEVICE}.json -> ${GH_OTA_REPO} (${GH_OTA_BRANCH})..."
+    local commit_url=""
+    if [ -n "$existing_sha" ]; then
+        commit_url="$(gh api -X PUT "repos/${GH_OTA_REPO}/contents/${DEVICE}.json" \
+            -f message="$commit_msg" \
+            -f branch="$GH_OTA_BRANCH" \
+            -f content="$local_b64" \
+            -f sha="$existing_sha" \
+            --jq '.commit.html_url')"
+    else
+        commit_url="$(gh api -X PUT "repos/${GH_OTA_REPO}/contents/${DEVICE}.json" \
+            -f message="$commit_msg" \
+            -f branch="$GH_OTA_BRANCH" \
+            -f content="$local_b64" \
+            --jq '.commit.html_url')"
+    fi
+    log "Committed ${DEVICE}.json: ${commit_url}"
+}
+
 # Load user config if present
 if [ -f "$CONFIG_FILE" ]; then
     # shellcheck disable=SC1090
@@ -366,7 +444,9 @@ PUBLISH_FULL_SF="${PUBLISH_FULL_SF:-1}"
 SF_USER="${SF_USER:-}"
 SF_PROJECT="${SF_PROJECT:-predatoros}"
 PUBLISH_DELTA_GH="${PUBLISH_DELTA_GH:-1}"
+PUBLISH_OTA_JSON="${PUBLISH_OTA_JSON:-1}"
 GH_OTA_REPO="${GH_OTA_REPO:-PredatorOS/OTA}"
+GH_OTA_BRANCH="${GH_OTA_BRANCH:-main}"
 GH_OTA_TAG="${GH_OTA_TAG:-}"
 PUBLISH_R2="${PUBLISH_R2:-0}"
 R2_REMOTE="${R2_REMOTE:-}"
@@ -382,6 +462,8 @@ BUILD_DIR="."
 FULL_ZIP=""
 SKIP_TARGET=0
 SKIP_FULL=0
+SKIP_DELTA=0
+SKIP_OTA_JSON=0
 FORCE_REMOTE=0
 PRINT_PATH=0
 ALLOW_MISSING=0
@@ -468,6 +550,14 @@ while [ $# -gt 0 ]; do
             SKIP_FULL=1
             shift
             ;;
+        --skip-delta)
+            SKIP_DELTA=1
+            shift
+            ;;
+        --skip-ota-json)
+            SKIP_OTA_JSON=1
+            shift
+            ;;
         --force-remote)
             FORCE_REMOTE=1
             shift
@@ -486,6 +576,11 @@ while [ $# -gt 0 ]; do
             ;;
         --publish-full-sf)
             PUBLISH_FULL_SF=1
+            shift
+            ;;
+        --publish-ota-json)
+            PUBLISH_OTA_JSON=1
+            SKIP_OTA_JSON=0
             shift
             ;;
         --publish-r2)
@@ -821,7 +916,7 @@ if [ "$SKIP_FULL" = "0" ]; then
 fi
 
 # 4. Publish Delta OTA (GitHub Releases if <= 1950 MiB, automatic fallback to SourceForge if larger)
-if [ -n "$DELTA_ZIP" ]; then
+if [ "$SKIP_DELTA" = "0" ] && [ -n "$DELTA_ZIP" ]; then
     DELTA_BYTES="$(file_size_bytes "$DELTA_ZIP")"
     if [ "$PUBLISH_DELTA_GH" = "1" ]; then
         if [ "$DELTA_BYTES" -le "$GH_MAX_DELTA_BYTES" ]; then
@@ -855,4 +950,15 @@ if [ -n "$DELTA_ZIP" ]; then
     fi
 fi
 
-log "Done! Next step: commit ${DEVICE}.json to PredatorOS/OTA."
+# 5. Auto-commit <device>.json to PredatorOS/OTA (only AFTER all uploads succeed)
+if [ "$PUBLISH_OTA_JSON" = "1" ] && [ "$SKIP_OTA_JSON" = "0" ]; then
+    if [ -n "$OTA_JSON" ]; then
+        gh_publish_ota_json "$OTA_JSON"
+    else
+        log "No ${DEVICE}.json found next to ${FULL_ZIP}; skipping OTA feed commit."
+    fi
+else
+    log "Skipped OTA JSON auto-commit (run without --skip-ota-json or commit ${DEVICE}.json to ${GH_OTA_REPO} manually)."
+fi
+
+log "All done!"
