@@ -95,9 +95,11 @@ PUBLISH_FULL_SF=1
 SF_USER=""
 SF_PROJECT="predatoros"
 
-# --- GitHub Settings (Delta OTA <= 1950 MiB + auto-commit <device>.json to OTA repo) ---
+# --- GitHub Settings (Delta OTA <= 1950 MiB + auto-commit <device>.json & archive/<device>.json) ---
 PUBLISH_DELTA_GH=1
 PUBLISH_OTA_JSON=1
+ARCHIVE_OTA_HISTORY=1
+KEEP_ARCHIVE_BUILDS=20
 GH_OTA_REPO="PredatorOS/OTA"
 GH_OTA_BRANCH="main"
 GH_OTA_TAG=""  # Auto-detected from zip version (e.g. 1.0) when empty
@@ -375,6 +377,9 @@ gh_publish_ota_json() {
     fi
 
     if [ "$DRY_RUN" = "1" ]; then
+        if [ "$ARCHIVE_OTA_HISTORY" = "1" ]; then
+            echo "[dry-run] gh api -X PUT repos/${GH_OTA_REPO}/contents/archive/${DEVICE}.json -f branch=${GH_OTA_BRANCH} (append previous ${DEVICE}.json if changed, keep ${KEEP_ARCHIVE_BUILDS})"
+        fi
         echo "[dry-run] gh api -X PUT repos/${GH_OTA_REPO}/contents/${DEVICE}.json -f branch=${GH_OTA_BRANCH} -f message=\"${commit_msg}\" (from ${ota_json_file})"
         return 0
     fi
@@ -382,14 +387,16 @@ gh_publish_ota_json() {
     local local_b64
     local_b64="$(python3 -c 'import base64, sys; print(base64.b64encode(open(sys.argv[1], "rb").read()).decode("ascii"))' "$ota_json_file")"
 
-    local existing_json existing_sha is_same
+    local existing_json existing_sha is_same existing_b64
     existing_json="$(gh api "repos/${GH_OTA_REPO}/contents/${DEVICE}.json?ref=${GH_OTA_BRANCH}" 2>/dev/null || true)"
     existing_sha=""
     is_same="0"
+    existing_b64=""
     if [ -n "$existing_json" ]; then
         {
             IFS= read -r existing_sha || true
             IFS= read -r is_same || true
+            IFS= read -r existing_b64 || true
         } < <(python3 -c '
 import json, sys
 local_b64 = sys.argv[1]
@@ -398,18 +405,131 @@ try:
 except Exception:
     print("")
     print("0")
+    print("")
     sys.exit(0)
 sha = data.get("sha") or ""
 remote_b64 = "".join((data.get("content") or "").split())
 same = "1" if (sha and remote_b64 == local_b64) else "0"
 print(sha)
 print(same)
+print(remote_b64 if sha else "")
 ' "$local_b64" <<< "$existing_json")
     fi
 
     if [ "$is_same" = "1" ]; then
         log "${DEVICE}.json is already up-to-date on ${GH_OTA_REPO} (${GH_OTA_BRANCH}); skipping commit."
         return 0
+    fi
+
+    # Archive previous <device>.json into archive/<device>.json so the website can
+    # list previous builds while keeping <device>.json single-entry for the Updater.
+    if [ "$ARCHIVE_OTA_HISTORY" = "1" ] && [ -n "$existing_sha" ] && [ -n "$existing_b64" ]; then
+        local archive_resp archive_sha archive_changed merged_archive_b64
+        archive_resp="$(gh api "repos/${GH_OTA_REPO}/contents/archive/${DEVICE}.json?ref=${GH_OTA_BRANCH}" 2>/dev/null || true)"
+        archive_sha=""
+        archive_changed="0"
+        merged_archive_b64=""
+        {
+            IFS= read -r archive_changed || true
+            IFS= read -r archive_sha || true
+            IFS= read -r merged_archive_b64 || true
+        } < <(python3 -c '
+import base64, json, sys
+
+new_path = sys.argv[1]
+old_b64 = sys.argv[2]
+keep_max = int(sys.argv[3]) if sys.argv[3].isdigit() else 20
+
+def parse_list_b64(b64_str):
+    if not b64_str:
+        return []
+    try:
+        obj = json.loads(base64.b64decode(b64_str).decode("utf-8"))
+        return obj if isinstance(obj, list) else []
+    except Exception:
+        return []
+
+def entry_key(entry):
+    dt = entry.get("datetime")
+    files = entry.get("files") or []
+    full_fn = ""
+    for f in files:
+        if isinstance(f, dict) and not f.get("incremental_from"):
+            full_fn = f.get("filename") or ""
+            break
+    return (dt, full_fn)
+
+try:
+    new_entries = json.load(open(new_path, "r", encoding="utf-8"))
+    if not isinstance(new_entries, list):
+        new_entries = []
+except Exception:
+    new_entries = []
+
+old_entries = parse_list_b64(old_b64)
+archive_sha = ""
+archive_remote_b64 = ""
+raw_resp = sys.stdin.read().strip()
+if raw_resp:
+    try:
+        resp_obj = json.loads(raw_resp)
+        archive_sha = resp_obj.get("sha") or ""
+        archive_remote_b64 = "".join((resp_obj.get("content") or "").split())
+    except Exception:
+        pass
+
+archive_entries = parse_list_b64(archive_remote_b64) if archive_sha else []
+new_keys = {entry_key(e) for e in new_entries if isinstance(e, dict)}
+
+seen = set()
+merged = []
+for e in old_entries + archive_entries:
+    if not isinstance(e, dict):
+        continue
+    k = entry_key(e)
+    if k in new_keys or k in seen:
+        continue
+    seen.add(k)
+    merged.append(e)
+
+merged.sort(key=lambda e: e.get("datetime") or 0, reverse=True)
+if keep_max > 0:
+    merged = merged[:keep_max]
+
+if not merged:
+    print("0")
+    print(archive_sha)
+    print("")
+    sys.exit(0)
+
+merged_bytes = (json.dumps(merged, indent=2) + "\n").encode("utf-8")
+merged_b64 = base64.b64encode(merged_bytes).decode("ascii")
+changed = "1" if (not archive_sha or merged_b64 != archive_remote_b64) else "0"
+print(changed)
+print(archive_sha)
+print(merged_b64)
+' "$ota_json_file" "$existing_b64" "$KEEP_ARCHIVE_BUILDS" <<< "$archive_resp")
+
+        if [ "$archive_changed" = "1" ] && [ -n "$merged_archive_b64" ]; then
+            log "Archiving previous ${DEVICE} build -> ${GH_OTA_REPO}/archive/${DEVICE}.json..."
+            local archive_msg="OTA: Archive previous ${DEVICE} build before ${build_label}"
+            local archive_url=""
+            if [ -n "$archive_sha" ]; then
+                archive_url="$(gh api -X PUT "repos/${GH_OTA_REPO}/contents/archive/${DEVICE}.json" \
+                    -f message="$archive_msg" \
+                    -f branch="$GH_OTA_BRANCH" \
+                    -f content="$merged_archive_b64" \
+                    -f sha="$archive_sha" \
+                    --jq '.commit.html_url')"
+            else
+                archive_url="$(gh api -X PUT "repos/${GH_OTA_REPO}/contents/archive/${DEVICE}.json" \
+                    -f message="$archive_msg" \
+                    -f branch="$GH_OTA_BRANCH" \
+                    -f content="$merged_archive_b64" \
+                    --jq '.commit.html_url')"
+            fi
+            log "Archived previous build: ${archive_url}"
+        fi
     fi
 
     log "Committing ${DEVICE}.json -> ${GH_OTA_REPO} (${GH_OTA_BRANCH})..."
@@ -445,6 +565,8 @@ SF_USER="${SF_USER:-}"
 SF_PROJECT="${SF_PROJECT:-predatoros}"
 PUBLISH_DELTA_GH="${PUBLISH_DELTA_GH:-1}"
 PUBLISH_OTA_JSON="${PUBLISH_OTA_JSON:-1}"
+ARCHIVE_OTA_HISTORY="${ARCHIVE_OTA_HISTORY:-1}"
+KEEP_ARCHIVE_BUILDS="${KEEP_ARCHIVE_BUILDS:-20}"
 GH_OTA_REPO="${GH_OTA_REPO:-PredatorOS/OTA}"
 GH_OTA_BRANCH="${GH_OTA_BRANCH:-main}"
 GH_OTA_TAG="${GH_OTA_TAG:-}"
