@@ -415,7 +415,7 @@ case "${AOSPA_BUILD_VARIANT}" in
                 -o "$DEVICE.json"
             checkExit
             echo -e ""
-            echo -e "${CLR_BLD_BLU}Commit this to the OTA repo as $DEVICE.json${CLR_RST}"
+            echo -e "${CLR_BLD_BLU}Generated $DEVICE.json (run vendor/aospa/build/tools/publish_ota.sh $DEVICE to upload & auto-commit to PredatorOS/OTA):${CLR_RST}"
             cat "$DEVICE.json"
             echo -e ""
         fi
