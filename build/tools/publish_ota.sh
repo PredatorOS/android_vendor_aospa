@@ -37,7 +37,8 @@ Usage:
       Create a starter config at ~/.predator-publish.env
 
   publish_ota.sh <device> [options]
-      Update local hot cache, archive target_files, and publish Full + Delta OTA.
+      Update local hot cache, publish Delta + OTA JSON first, then Full OTA
+      and archive target_files.
 
   publish_ota.sh --pull-base <device> [dest_dir]
       Ensure the newest target_files.zip for <device> is ready locally for
@@ -59,7 +60,7 @@ Options:
   --allow-missing       With --pull-base, exit 0 with empty output if no previous build exists yet
   --publish-delta-gh    Upload delta zip to GitHub Releases (auto-fallback to SF if > 1950 MiB)
   --publish-full-sf     Upload full zip to SourceForge FRS
-  --publish-ota-json    Auto-commit <device>.json to PredatorOS/OTA after uploads succeed
+  --publish-ota-json    Auto-commit <device>.json to PredatorOS/OTA (right after delta if present, else after full)
   --publish-r2          Upload full + delta zips to Cloudflare R2 via rclone
   --dry-run             Print actions without transferring or deleting files
   -h, --help            Show this help
@@ -953,7 +954,84 @@ if [ "$SKIP_TARGET" = "0" ] && [ -n "$TARGET_FILES_ZIP" ]; then
     fi
 fi
 
-# 2. Archive target_files to configured backend
+OTA_JSON_PUBLISHED=0
+publish_ota_json_once() {
+    [ "$OTA_JSON_PUBLISHED" = "0" ] || return 0
+    OTA_JSON_PUBLISHED=1
+    if [ "$PUBLISH_OTA_JSON" = "1" ] && [ "$SKIP_OTA_JSON" = "0" ]; then
+        if [ -n "$OTA_JSON" ]; then
+            gh_publish_ota_json "$OTA_JSON"
+        else
+            log "No ${DEVICE}.json found next to ${FULL_ZIP}; skipping OTA feed commit."
+        fi
+    else
+        log "Skipped OTA JSON auto-commit (run without --skip-ota-json or commit ${DEVICE}.json to ${GH_OTA_REPO} manually)."
+    fi
+}
+
+# 2. Publish Delta OTA first (small & fast -> GitHub Releases if <= 1950 MiB, SF fallback if larger)
+DELTA_PUBLISHED=0
+if [ "$SKIP_DELTA" = "0" ] && [ -n "$DELTA_ZIP" ]; then
+    DELTA_BYTES="$(file_size_bytes "$DELTA_ZIP")"
+    if [ "$PUBLISH_DELTA_GH" = "1" ]; then
+        if [ "$DELTA_BYTES" -le "$GH_MAX_DELTA_BYTES" ]; then
+            command -v gh >/dev/null 2>&1 || die "gh CLI not found; install GitHub CLI to publish delta to GitHub Releases"
+            [ -n "$RELEASE_TAG" ] || die "Could not determine GitHub release tag; set GH_OTA_TAG in $CONFIG_FILE"
+            if [ "$DRY_RUN" = "0" ]; then
+                if ! gh release view "$RELEASE_TAG" --repo "$GH_OTA_REPO" >/dev/null 2>&1; then
+                    log "Creating missing GitHub release tag ${RELEASE_TAG} on ${GH_OTA_REPO}..."
+                    gh release create "$RELEASE_TAG" --repo "$GH_OTA_REPO" \
+                        --title "PredatorOS ${RELEASE_TAG}" \
+                        --notes "Official PredatorOS ${RELEASE_TAG} incremental delta OTA packages."
+                fi
+            fi
+            log "Publishing delta OTA ($(du -h "$DELTA_ZIP" | cut -f1)) -> GitHub Releases (${GH_OTA_REPO} tag ${RELEASE_TAG})..."
+            run_cmd gh release upload "$RELEASE_TAG" "$DELTA_ZIP" --repo "$GH_OTA_REPO" --clobber
+            DELTA_PUBLISHED=1
+        else
+            warn "Delta OTA ($(du -h "$DELTA_ZIP" | cut -f1), ${DELTA_BYTES} B) exceeds GitHub 2 GiB limit!"
+            warn "Automatically falling back to SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
+            sf_upload_raw "$DELTA_ZIP" "${DEVICE}"
+            DELTA_PUBLISHED=1
+        fi
+    elif [ "$PUBLISH_FULL_SF" = "1" ]; then
+        log "Publishing delta OTA -> SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
+        sf_upload_raw "$DELTA_ZIP" "${DEVICE}"
+        DELTA_PUBLISHED=1
+    fi
+
+    if [ "$PUBLISH_R2" = "1" ]; then
+        RCLONE_BIN="$(find_rclone)"
+        [ -n "$R2_REMOTE" ] || die "R2_REMOTE is empty; set R2_REMOTE in $CONFIG_FILE"
+        log "Publishing delta OTA -> Cloudflare R2 (${R2_REMOTE}/${DEVICE}/)..."
+        run_cmd "$RCLONE_BIN" copy --progress "$DELTA_ZIP" "${R2_REMOTE}/${DEVICE}/"
+        DELTA_PUBLISHED=1
+    fi
+fi
+
+# 3. Auto-commit <device>.json immediately once Delta OTA is live (or when Full upload is skipped)
+if [ "$DELTA_PUBLISHED" = "1" ] || [ "$SKIP_FULL" = "1" ]; then
+    publish_ota_json_once
+fi
+
+# 4. Publish Full OTA
+if [ "$SKIP_FULL" = "0" ]; then
+    if [ "$PUBLISH_FULL_SF" = "1" ]; then
+        log "Publishing full OTA -> SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
+        sf_upload_raw "$FULL_ZIP" "${DEVICE}"
+    fi
+    if [ "$PUBLISH_R2" = "1" ]; then
+        RCLONE_BIN="$(find_rclone)"
+        [ -n "$R2_REMOTE" ] || die "R2_REMOTE is empty; set R2_REMOTE in $CONFIG_FILE"
+        log "Publishing full OTA -> Cloudflare R2 (${R2_REMOTE}/${DEVICE}/)..."
+        run_cmd "$RCLONE_BIN" copy --progress "$FULL_ZIP" "${R2_REMOTE}/${DEVICE}/"
+    fi
+fi
+
+# For full-only builds (no delta published), commit <device>.json right after Full OTA finishes
+publish_ota_json_once
+
+# 5. Archive target_files to configured backend last (largest upload, not needed by Updater)
 case "$ARCHIVE_MODE" in
     sourceforge)
         if [ -n "$TARGET_ARCHIVE_FILE" ]; then
@@ -1022,65 +1100,5 @@ case "$ARCHIVE_MODE" in
         die "Unknown ARCHIVE_MODE: ${ARCHIVE_MODE}"
         ;;
 esac
-
-# 3. Publish Full OTA
-if [ "$SKIP_FULL" = "0" ]; then
-    if [ "$PUBLISH_FULL_SF" = "1" ]; then
-        log "Publishing full OTA -> SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
-        sf_upload_raw "$FULL_ZIP" "${DEVICE}"
-    fi
-    if [ "$PUBLISH_R2" = "1" ]; then
-        RCLONE_BIN="$(find_rclone)"
-        [ -n "$R2_REMOTE" ] || die "R2_REMOTE is empty; set R2_REMOTE in $CONFIG_FILE"
-        log "Publishing full OTA -> Cloudflare R2 (${R2_REMOTE}/${DEVICE}/)..."
-        run_cmd "$RCLONE_BIN" copy --progress "$FULL_ZIP" "${R2_REMOTE}/${DEVICE}/"
-    fi
-fi
-
-# 4. Publish Delta OTA (GitHub Releases if <= 1950 MiB, automatic fallback to SourceForge if larger)
-if [ "$SKIP_DELTA" = "0" ] && [ -n "$DELTA_ZIP" ]; then
-    DELTA_BYTES="$(file_size_bytes "$DELTA_ZIP")"
-    if [ "$PUBLISH_DELTA_GH" = "1" ]; then
-        if [ "$DELTA_BYTES" -le "$GH_MAX_DELTA_BYTES" ]; then
-            command -v gh >/dev/null 2>&1 || die "gh CLI not found; install GitHub CLI to publish delta to GitHub Releases"
-            [ -n "$RELEASE_TAG" ] || die "Could not determine GitHub release tag; set GH_OTA_TAG in $CONFIG_FILE"
-            if [ "$DRY_RUN" = "0" ]; then
-                if ! gh release view "$RELEASE_TAG" --repo "$GH_OTA_REPO" >/dev/null 2>&1; then
-                    log "Creating missing GitHub release tag ${RELEASE_TAG} on ${GH_OTA_REPO}..."
-                    gh release create "$RELEASE_TAG" --repo "$GH_OTA_REPO" \
-                        --title "PredatorOS ${RELEASE_TAG}" \
-                        --notes "Official PredatorOS ${RELEASE_TAG} incremental delta OTA packages."
-                fi
-            fi
-            log "Publishing delta OTA ($(du -h "$DELTA_ZIP" | cut -f1)) -> GitHub Releases (${GH_OTA_REPO} tag ${RELEASE_TAG})..."
-            run_cmd gh release upload "$RELEASE_TAG" "$DELTA_ZIP" --repo "$GH_OTA_REPO" --clobber
-        else
-            warn "Delta OTA ($(du -h "$DELTA_ZIP" | cut -f1), ${DELTA_BYTES} B) exceeds GitHub 2 GiB limit!"
-            warn "Automatically falling back to SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
-            sf_upload_raw "$DELTA_ZIP" "${DEVICE}"
-        fi
-    elif [ "$PUBLISH_FULL_SF" = "1" ]; then
-        log "Publishing delta OTA -> SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
-        sf_upload_raw "$DELTA_ZIP" "${DEVICE}"
-    fi
-
-    if [ "$PUBLISH_R2" = "1" ]; then
-        RCLONE_BIN="$(find_rclone)"
-        [ -n "$R2_REMOTE" ] || die "R2_REMOTE is empty; set R2_REMOTE in $CONFIG_FILE"
-        log "Publishing delta OTA -> Cloudflare R2 (${R2_REMOTE}/${DEVICE}/)..."
-        run_cmd "$RCLONE_BIN" copy --progress "$DELTA_ZIP" "${R2_REMOTE}/${DEVICE}/"
-    fi
-fi
-
-# 5. Auto-commit <device>.json to PredatorOS/OTA (only AFTER all uploads succeed)
-if [ "$PUBLISH_OTA_JSON" = "1" ] && [ "$SKIP_OTA_JSON" = "0" ]; then
-    if [ -n "$OTA_JSON" ]; then
-        gh_publish_ota_json "$OTA_JSON"
-    else
-        log "No ${DEVICE}.json found next to ${FULL_ZIP}; skipping OTA feed commit."
-    fi
-else
-    log "Skipped OTA JSON auto-commit (run without --skip-ota-json or commit ${DEVICE}.json to ${GH_OTA_REPO} manually)."
-fi
 
 log "All done!"
