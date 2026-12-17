@@ -10,10 +10,10 @@
 #   - Default mode (ARCHIVE_MODE="pixeldrain", PUBLISH_FULL_PD=1):
 #       * Uses PixelDrain's REST API (inspired by Saikrishna1504/PixelDrain_Upload)
 #         via curl + API key — no SFTP/rsync required.
-#       * Full OTA (<= 19.5 GB)       -> PixelDrain, automatically rewriting the
+#       * Full OTA (<= 9.5 GB)        -> PixelDrain, automatically rewriting the
 #         Full OTA download URL in <device>.json before committing to PredatorOS/OTA.
-#       * target_files.zip (any size) -> PixelDrain (up to 20 GB/file free;
-#         automatically splits files > 19.5 GB into 4 GB chunks + SHA-256 .meta
+#       * target_files.zip (any size) -> PixelDrain (free tier max 10 GB/file;
+#         automatically splits files > 9.5 GB into 4 GB chunks + SHA-256 .meta
 #         manifest; --pull-base pulls, reassembles, and verifies SHA-256).
 #       * Delta OTA (<= 1950 MiB)     -> GitHub Releases (PredatorOS/OTA)
 #         Automatically falls back to PixelDrain (or SourceForge if PUBLISH_FULL_SF=1)
@@ -27,11 +27,11 @@ CONFIG_FILE="${PREDATOR_PUBLISH_CONFIG:-$HOME/.predator-publish.env}"
 # Safe ceilings matching gen_ota_json.py, SourceForge FRS, & PixelDrain documentation:
 # - GitHub Releases hard limit is 2 GiB (2,147,483,648 B); use 1950 MiB margin.
 # - SourceForge mirror replication hard limit is 10 GB per file; split above 9.5 GB.
-# - PixelDrain free tier hard limit is 20 GB per file; split above 19.5 GB.
+# - PixelDrain free tier hard limit is 10 GB per file; split above 9.5 GB.
 GH_MAX_DELTA_BYTES="${GH_MAX_DELTA_BYTES:-$((1950 * 1024 * 1024))}"
 SF_MAX_FILE_BYTES="${SF_MAX_FILE_BYTES:-$((9500 * 1000 * 1000))}"
 SF_CHUNK_SIZE="${SF_CHUNK_SIZE:-4000M}"
-PD_MAX_FILE_BYTES="${PD_MAX_FILE_BYTES:-$((19500 * 1000 * 1000))}"
+PD_MAX_FILE_BYTES="${PD_MAX_FILE_BYTES:-$((9500 * 1000 * 1000))}"
 PD_CHUNK_SIZE="${PD_CHUNK_SIZE:-4000M}"
 
 usage() {
@@ -86,8 +86,8 @@ write_starter_config() {
 # PredatorOS Full-Automation OTA Publish Config (~/.predator-publish.env)
 
 # Archive backend for target_files:
-#   pixeldrain    : (Default) PixelDrain REST API (no SFTP needed, up to 20 GB/file free;
-#                   auto-splits > 19.5 GB + SHA-256 .meta). Requires PIXELDRAIN_API_KEY.
+#   pixeldrain    : (Default) PixelDrain REST API (no SFTP needed, free tier 10 GB/file;
+#                   auto-splits > 9.5 GB into 4 GB chunks + SHA-256 .meta). Requires PIXELDRAIN_API_KEY.
 #   sourceforge   : SourceForge /files/target_files/<device>/ (Rp 0 unlimited, multi-maintainer;
 #                   auto-splits > 9.5 GB into 4 GB chunks + SHA-256 manifest)
 #   gdrive-relay  : Google Drive 15 GB relay -> Proxmox ReCasaOS 450 GB auto-drain
