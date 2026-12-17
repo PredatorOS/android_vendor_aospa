@@ -12,9 +12,11 @@
 #         via curl + API key — no SFTP/rsync required.
 #       * Full OTA (<= 9.5 GB)        -> PixelDrain, automatically rewriting the
 #         Full OTA download URL in <device>.json before committing to PredatorOS/OTA.
-#       * target_files.zip (any size) -> PixelDrain (free tier max 10 GB/file;
-#         automatically splits files > 9.5 GB into 4 GB chunks + SHA-256 .meta
-#         manifest; --pull-base pulls, reassembles, and verifies SHA-256).
+#       * target_files.zip (any size) -> Always compressed with zstd (-T0) before
+#         uploading to PixelDrain (or any remote archive backend), shrinking 11 GB
+#         bases well below PixelDrain's 6 GB/day free download throttle & 10 GB
+#         per-file limit; still auto-splits if > 9.5 GB + SHA-256 .meta manifest;
+#         --pull-base pulls, reassembles, decompresses, and verifies SHA-256.
 #       * Delta OTA (<= 1950 MiB)     -> GitHub Releases (PredatorOS/OTA)
 #         Automatically falls back to PixelDrain (or SourceForge if PUBLISH_FULL_SF=1)
 #         if > 1950 MiB, matching gen_ota_json.py.
@@ -70,6 +72,8 @@ Options:
   --publish-full-sf     Upload full zip to SourceForge FRS (disables PixelDrain unless --publish-full-pd is also passed)
   --pd-api-key <key>    Override PIXELDRAIN_API_KEY for this run
   --pd-bypass           Use https://cdn.pixeldrain.eu.cc/{id} in <device>.json instead of official API direct link
+  --zstd-level <N>      zstd compression level for target_files.zip (default: ZSTD_LEVEL or 6)
+  --no-compress         Disable automatic zstd compression of target_files.zip
   --publish-ota-json    Auto-commit <device>.json to PredatorOS/OTA (right after delta if present, else after full)
   --publish-r2          Upload full + delta zips to Cloudflare R2 via rclone
   --dry-run             Print actions without transferring or deleting files
@@ -101,6 +105,11 @@ LOCAL_BASE_DIR="$HOME/predator/ota_base"
 
 # Keep newest N archived target_files builds per device (0 = keep all)
 KEEP_BUILDS=2
+
+# Always compress target_files.zip with multi-threaded zstd before uploading to remote archive
+# (shrinks ~11 GB target_files well below PixelDrain's 6 GB/day download throttle & 10 GB file cap).
+COMPRESS_TARGET_FILES=1
+ZSTD_LEVEL=6
 
 # --- PixelDrain Settings (Default Full OTA + target_files + oversized Delta fallback) ---
 # Get your API key from https://pixeldrain.com/user/api_keys (inspired by Saikrishna1504/PixelDrain_Upload).
@@ -187,6 +196,74 @@ find_rclone() {
     fi
 }
 
+# Compresses $1 into $2/<basename>.zst using multi-threaded zstd when COMPRESS_TARGET_FILES=1.
+# Sets: PREPARED_TF_PATH, PREPARED_TF_NAME, PREPARED_TF_COMPRESSION, PREPARED_TF_SHA256
+prepare_target_files_upload() {
+    local src_file="$1"
+    local stage_dir="$2"
+    local src_name
+    src_name="$(basename "$src_file")"
+
+    PREPARED_TF_PATH="$src_file"
+    PREPARED_TF_NAME="$src_name"
+    PREPARED_TF_COMPRESSION="none"
+    PREPARED_TF_SHA256=""
+
+    if [ "$COMPRESS_TARGET_FILES" != "1" ]; then
+        return 0
+    fi
+    if ! command -v zstd >/dev/null 2>&1; then
+        warn "zstd not found (install via 'sudo apt install zstd'); uploading ${src_name} uncompressed."
+        return 0
+    fi
+
+    local dst_file="${stage_dir}/${src_name}.zst"
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[dry-run] zstd -T0 -${ZSTD_LEVEL} -f -o ${dst_file} ${src_file}"
+        PREPARED_TF_PATH="$dst_file"
+        PREPARED_TF_NAME="${src_name}.zst"
+        PREPARED_TF_COMPRESSION="zstd"
+        return 0
+    fi
+
+    local orig_bytes orig_hr
+    orig_bytes="$(file_size_bytes "$src_file")"
+    orig_hr="$(du -h "$src_file" | cut -f1)"
+    log "Compressing ${src_name} (${orig_hr}) with zstd -T0 -${ZSTD_LEVEL}..."
+    zstd -T0 "-${ZSTD_LEVEL}" -f -o "$dst_file" "$src_file"
+
+    local comp_bytes comp_hr pct_saved
+    comp_bytes="$(file_size_bytes "$dst_file")"
+    comp_hr="$(du -h "$dst_file" | cut -f1)"
+    pct_saved="$(python3 -c 'import sys; o, c = int(sys.argv[1]), int(sys.argv[2]); print(round((1 - c / o) * 100, 1) if o > 0 else 0)' "$orig_bytes" "$comp_bytes")"
+    log "Compressed ${src_name}: ${orig_hr} -> ${comp_hr} (${pct_saved}% smaller)"
+
+    PREPARED_TF_PATH="$dst_file"
+    PREPARED_TF_NAME="${src_name}.zst"
+    PREPARED_TF_COMPRESSION="zstd"
+    PREPARED_TF_SHA256="$(sha256sum "$dst_file" | awk '{print $1}')"
+}
+
+decompress_zst_to_zip() {
+    local zst_file="$1"
+    local out_zip="$2"
+    local expected_zst_sha="${3:-}"
+    if [ -n "$expected_zst_sha" ]; then
+        log "Verifying compressed SHA-256 of $(basename "$zst_file")..."
+        local actual_zst_sha
+        actual_zst_sha="$(sha256sum "$zst_file" | awk '{print $1}')"
+        if [ "$actual_zst_sha" != "$expected_zst_sha" ]; then
+            rm -f -- "$zst_file"
+            die "Compressed SHA-256 mismatch! Expected ${expected_zst_sha}, got ${actual_zst_sha}"
+        fi
+    fi
+    command -v zstd >/dev/null 2>&1 || die "zstd is required to decompress $(basename "$zst_file"); install zstd (e.g. sudo apt install zstd)"
+    log "Decompressing $(basename "$zst_file") -> $(basename "$out_zip")..."
+    zstd -d -T0 -f "$zst_file" -o "${out_zip}.tmp"
+    mv -f "${out_zip}.tmp" "$out_zip"
+    rm -f -- "$zst_file"
+}
+
 sf_ensure_dir() {
     local rel_path="$1"
     [ -n "$SF_USER" ] || die "SF_USER is empty; set SF_USER in $CONFIG_FILE"
@@ -233,13 +310,18 @@ sf_upload_target_files() {
     sf_ensure_dir "$rel_dir"
 
     if [ "$DRY_RUN" = "1" ]; then
+        local dry_upload_name="$tf_name"
+        if [ "$COMPRESS_TARGET_FILES" = "1" ]; then
+            echo "[dry-run] zstd -T0 -${ZSTD_LEVEL} -f -o <stage>/${tf_name}.zst ${tf_file}"
+            dry_upload_name="${tf_name}.zst"
+        fi
         if [ "$tf_size" -gt "$SF_MAX_FILE_BYTES" ]; then
-            log "${tf_name} ($(du -h "$tf_file" | cut -f1)) > 9.5 GB SourceForge limit -> would split into ${SF_CHUNK_SIZE} parts"
-            echo "[dry-run] split -b ${SF_CHUNK_SIZE} -d -a 2 ${tf_file} <stage>/${tf_name}.part"
-            echo "[dry-run] rsync -avP --partial -e ssh <stage>/${tf_name}.part* ${SF_USER}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/${rel_dir}/"
+            log "${dry_upload_name} -> would split into ${SF_CHUNK_SIZE} parts if > 9.5 GB after compression"
+            echo "[dry-run] split -b ${SF_CHUNK_SIZE} -d -a 2 <stage>/${dry_upload_name} <stage>/${dry_upload_name}.part"
+            echo "[dry-run] rsync -avP --partial -e ssh <stage>/${dry_upload_name}.part* ${SF_USER}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/${rel_dir}/"
         else
-            log "Uploading ${tf_name} -> SourceForge (${rel_dir}/)..."
-            sf_upload_raw "$tf_file" "$rel_dir"
+            log "Uploading ${dry_upload_name} -> SourceForge (${rel_dir}/)..."
+            echo "[dry-run] rsync -avP --partial -e ssh <stage>/${dry_upload_name} ${SF_USER}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/${rel_dir}/"
         fi
         echo "[dry-run] rsync -avP --partial -e ssh <stage>/${tf_name}.meta ${SF_USER}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/${rel_dir}/"
         return 0
@@ -254,12 +336,21 @@ sf_upload_target_files() {
     local tf_sha
     tf_sha="$(sha256sum "$tf_file" | awk '{print $1}')"
 
+    prepare_target_files_upload "$tf_file" "$tmp_stage"
+    local upload_path="$PREPARED_TF_PATH"
+    local upload_name="$PREPARED_TF_NAME"
+    local upload_size
+    upload_size="$(file_size_bytes "$upload_path")"
+
     local part_names=()
-    if [ "$tf_size" -gt "$SF_MAX_FILE_BYTES" ]; then
-        log "${tf_name} ($(du -h "$tf_file" | cut -f1)) > 9.5 GB SourceForge limit -> splitting into ${SF_CHUNK_SIZE} parts..."
-        split -b "$SF_CHUNK_SIZE" -d -a 2 -- "$tf_file" "${tmp_stage}/${tf_name}.part"
+    if [ "$upload_size" -gt "$SF_MAX_FILE_BYTES" ]; then
+        log "${upload_name} ($(du -h "$upload_path" | cut -f1)) > 9.5 GB SourceForge limit -> splitting into ${SF_CHUNK_SIZE} parts..."
+        split -b "$SF_CHUNK_SIZE" -d -a 2 -- "$upload_path" "${tmp_stage}/${upload_name}.part"
+        if [ "$PREPARED_TF_COMPRESSION" = "zstd" ]; then
+            rm -f -- "$upload_path"
+        fi
         local part
-        for part in "${tmp_stage}/${tf_name}".part*; do
+        for part in "${tmp_stage}/${upload_name}".part*; do
             part_names+=("$(basename "$part")")
             log "Uploading $(basename "$part") ($(du -h "$part" | cut -f1)) -> SourceForge (${rel_dir}/)..."
             rsync -avP --partial -e ssh "$part" \
@@ -267,9 +358,12 @@ sf_upload_target_files() {
             rm -f -- "$part"
         done
     else
-        part_names=("$tf_name")
-        log "Uploading ${tf_name} -> SourceForge (${rel_dir}/)..."
-        sf_upload_raw "$tf_file" "$rel_dir"
+        part_names=("$upload_name")
+        log "Uploading ${upload_name} -> SourceForge (${rel_dir}/)..."
+        sf_upload_raw "$upload_path" "$rel_dir"
+        if [ "$PREPARED_TF_COMPRESSION" = "zstd" ]; then
+            rm -f -- "$upload_path"
+        fi
     fi
 
     local meta_file="${tmp_stage}/${tf_name}.meta"
@@ -277,6 +371,12 @@ sf_upload_target_files() {
         echo "filename=${tf_name}"
         echo "sha256=${tf_sha}"
         echo "size=${tf_size}"
+        echo "compression=${PREPARED_TF_COMPRESSION}"
+        if [ "$PREPARED_TF_COMPRESSION" = "zstd" ]; then
+            echo "compressed_filename=${upload_name}"
+            echo "compressed_sha256=${PREPARED_TF_SHA256}"
+            echo "compressed_size=${upload_size}"
+        fi
         echo "parts=${part_names[*]}"
     } > "$meta_file"
 
@@ -310,7 +410,7 @@ sf_prune_target_files() {
             echo "  pruning $(basename "$base_prefix") (+ chunks/meta)"
             while IFS= read -r candidate; do
                 case "$candidate" in
-                    "$base_prefix"|"$base_prefix.meta"|"$base_prefix.part"*)
+                    "$base_prefix"|"$base_prefix.meta"|"$base_prefix.zst"|"$base_prefix.part"*|"$base_prefix.zst.part"*)
                         rm_batch+="rm ${candidate}"$'\n'
                         ;;
                 esac
@@ -351,7 +451,7 @@ for item in root.findall("./channel/item"):
     name = title.rsplit("/", 1)[-1]
     if name.endswith("-target_files.zip.meta"):
         metas.append((ts, name, link))
-    elif name.endswith("-target_files.zip"):
+    elif name.endswith(("-target_files.zip", "-target_files.zip.zst")):
         singles.append((ts, name, link))
 if metas:
     metas.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -505,6 +605,8 @@ meta_suffixes = (
 single_suffixes = (
     f"-{device}-target_files.zip",
     f"-{device}-signed-target_files.zip",
+    f"-{device}-target_files.zip.zst",
+    f"-{device}-signed-target_files.zip.zst",
 )
 
 metas = []
@@ -541,12 +643,17 @@ pd_upload_target_files() {
     tf_size="$(file_size_bytes "$tf_file")"
 
     if [ "$DRY_RUN" = "1" ]; then
+        local dry_upload_name="$tf_name"
+        if [ "$COMPRESS_TARGET_FILES" = "1" ]; then
+            echo "[dry-run] zstd -T0 -${ZSTD_LEVEL} -f -o <stage>/${tf_name}.zst ${tf_file}"
+            dry_upload_name="${tf_name}.zst"
+        fi
         if [ "$PD_MAX_FILE_BYTES" -gt 0 ] && [ "$tf_size" -gt "$PD_MAX_FILE_BYTES" ]; then
-            log "${tf_name} ($(du -h "$tf_file" | cut -f1)) > PixelDrain ceiling -> would split into ${PD_CHUNK_SIZE} parts"
-            echo "[dry-run] split -b ${PD_CHUNK_SIZE} -d -a 2 ${tf_file} <stage>/${tf_name}.part"
-            echo "[dry-run] curl -T <stage>/${tf_name}.part* -u :*** https://pixeldrain.com/api/file/<part> --progress-bar"
+            log "${dry_upload_name} -> would split into ${PD_CHUNK_SIZE} parts if > PixelDrain ceiling after compression"
+            echo "[dry-run] split -b ${PD_CHUNK_SIZE} -d -a 2 <stage>/${dry_upload_name} <stage>/${dry_upload_name}.part"
+            echo "[dry-run] curl -T <stage>/${dry_upload_name}.part* -u :*** https://pixeldrain.com/api/file/<part> --progress-bar"
         else
-            pd_upload_file "$tf_file" "$tf_name"
+            echo "[dry-run] curl -T <stage>/${dry_upload_name} -u :*** https://pixeldrain.com/api/file/${dry_upload_name} --progress-bar"
         fi
         echo "[dry-run] curl -T <stage>/${tf_name}.meta -u :*** https://pixeldrain.com/api/file/${tf_name}.meta --progress-bar"
         return 0
@@ -561,13 +668,22 @@ pd_upload_target_files() {
     local tf_sha
     tf_sha="$(sha256sum "$tf_file" | awk '{print $1}')"
 
+    prepare_target_files_upload "$tf_file" "$tmp_stage"
+    local upload_path="$PREPARED_TF_PATH"
+    local upload_name="$PREPARED_TF_NAME"
+    local upload_size
+    upload_size="$(file_size_bytes "$upload_path")"
+
     local part_names=()
     local part_ids=()
-    if [ "$PD_MAX_FILE_BYTES" -gt 0 ] && [ "$tf_size" -gt "$PD_MAX_FILE_BYTES" ]; then
-        log "${tf_name} ($(du -h "$tf_file" | cut -f1)) > PixelDrain ceiling -> splitting into ${PD_CHUNK_SIZE} parts..."
-        split -b "$PD_CHUNK_SIZE" -d -a 2 -- "$tf_file" "${tmp_stage}/${tf_name}.part"
+    if [ "$PD_MAX_FILE_BYTES" -gt 0 ] && [ "$upload_size" -gt "$PD_MAX_FILE_BYTES" ]; then
+        log "${upload_name} ($(du -h "$upload_path" | cut -f1)) > PixelDrain ceiling -> splitting into ${PD_CHUNK_SIZE} parts..."
+        split -b "$PD_CHUNK_SIZE" -d -a 2 -- "$upload_path" "${tmp_stage}/${upload_name}.part"
+        if [ "$PREPARED_TF_COMPRESSION" = "zstd" ]; then
+            rm -f -- "$upload_path"
+        fi
         local part p_name
-        for part in "${tmp_stage}/${tf_name}".part*; do
+        for part in "${tmp_stage}/${upload_name}".part*; do
             p_name="$(basename "$part")"
             pd_upload_file "$part" "$p_name"
             part_names+=("$p_name")
@@ -575,9 +691,12 @@ pd_upload_target_files() {
             rm -f -- "$part"
         done
     else
-        pd_upload_file "$tf_file" "$tf_name"
-        part_names=("$tf_name")
+        pd_upload_file "$upload_path" "$upload_name"
+        part_names=("$upload_name")
         part_ids=("$LAST_PD_FILE_ID")
+        if [ "$PREPARED_TF_COMPRESSION" = "zstd" ]; then
+            rm -f -- "$upload_path"
+        fi
     fi
 
     local meta_file="${tmp_stage}/${tf_name}.meta"
@@ -586,6 +705,12 @@ pd_upload_target_files() {
         echo "filename=${tf_name}"
         echo "sha256=${tf_sha}"
         echo "size=${tf_size}"
+        echo "compression=${PREPARED_TF_COMPRESSION}"
+        if [ "$PREPARED_TF_COMPRESSION" = "zstd" ]; then
+            echo "compressed_filename=${upload_name}"
+            echo "compressed_sha256=${PREPARED_TF_SHA256}"
+            echo "compressed_size=${upload_size}"
+        fi
         echo "parts=${part_names[*]}"
         echo "part_ids=${part_ids[*]}"
     } > "$meta_file"
@@ -653,7 +778,7 @@ for old_meta in metas[keep_builds:]:
         fname = f.get("name") or ""
         if not fid or fid in seen:
             continue
-        if fname == prefix or fname.startswith(prefix + ".part"):
+        if fname in (prefix, prefix + ".zst") or fname.startswith((prefix + ".part", prefix + ".zst.part")):
             seen.add(fid)
             prune_ids.append((fid, fname))
 
@@ -908,6 +1033,8 @@ fi
 ARCHIVE_MODE="${ARCHIVE_MODE:-pixeldrain}"
 LOCAL_BASE_DIR="${LOCAL_BASE_DIR:-$HOME/predator/ota_base}"
 KEEP_BUILDS="${KEEP_BUILDS:-2}"
+COMPRESS_TARGET_FILES="${COMPRESS_TARGET_FILES:-1}"
+ZSTD_LEVEL="${ZSTD_LEVEL:-6}"
 PUBLISH_FULL_SF="${PUBLISH_FULL_SF:-0}"
 SF_USER="${SF_USER:-}"
 SF_PROJECT="${SF_PROJECT:-predatoros}"
@@ -1087,6 +1214,16 @@ while [ $# -gt 0 ]; do
             PIXELDRAIN_URL_TEMPLATE="https://cdn.pixeldrain.eu.cc/{id}"
             shift
             ;;
+        --zstd-level)
+            shift
+            [ $# -gt 0 ] || die "--zstd-level requires an integer (1-19)"
+            ZSTD_LEVEL="$1"
+            shift
+            ;;
+        --no-compress)
+            COMPRESS_TARGET_FILES=0
+            shift
+            ;;
         --publish-ota-json)
             PUBLISH_OTA_JSON=1
             SKIP_OTA_JSON=0
@@ -1132,6 +1269,7 @@ fi
 [ -n "$DEVICE" ] || die "Missing <device> argument (e.g. publish_ota.sh annibale)"
 [[ "$DEVICE" =~ ^[A-Za-z0-9._-]+$ ]] || die "Invalid device codename: $DEVICE"
 [[ "$KEEP_BUILDS" =~ ^[0-9]+$ ]] || die "--keep must be a non-negative integer"
+[[ "$ZSTD_LEVEL" =~ ^[0-9]+$ ]] || die "--zstd-level must be a positive integer"
 
 # ==============================================================================
 # MODE: --pull-base <device>
@@ -1191,14 +1329,24 @@ if [ "$MODE" = "pull" ]; then
             if [ -f "$META_TMP" ]; then
                 META_FILENAME="$(grep '^filename=' "$META_TMP" | cut -d= -f2-)"
                 META_SHA256="$(grep '^sha256=' "$META_TMP" | cut -d= -f2-)"
+                META_COMPRESSION="$(grep '^compression=' "$META_TMP" | cut -d= -f2- || true)"
+                META_COMP_FILENAME="$(grep '^compressed_filename=' "$META_TMP" | cut -d= -f2- || true)"
+                META_COMP_SHA256="$(grep '^compressed_sha256=' "$META_TMP" | cut -d= -f2- || true)"
                 META_PARTS="$(grep '^parts=' "$META_TMP" | cut -d= -f2-)"
                 rm -f "$META_TMP"
                 [ -n "$META_FILENAME" ] && [ -n "$META_PARTS" ] || die "Malformed .meta manifest"
 
                 read -r -a PART_ARR <<< "$META_PARTS"
                 OUT_ZIP="${PULL_DEST}/${META_FILENAME}"
-                if [ "${#PART_ARR[@]}" -eq 1 ] && [ "${PART_ARR[0]}" = "$META_FILENAME" ]; then
-                    sf_download_part "$REL_DIR" "$META_FILENAME" "$OUT_ZIP"
+                if [ "$META_COMPRESSION" = "zstd" ]; then
+                    DL_NAME="${META_COMP_FILENAME:-${META_FILENAME}.zst}"
+                    DL_TARGET="${PULL_DEST}/${DL_NAME}"
+                else
+                    DL_NAME="$META_FILENAME"
+                    DL_TARGET="$OUT_ZIP"
+                fi
+                if [ "${#PART_ARR[@]}" -eq 1 ] && [ "${PART_ARR[0]}" = "$DL_NAME" ]; then
+                    sf_download_part "$REL_DIR" "$DL_NAME" "$DL_TARGET"
                 else
                     PART_LOCAL_PATHS=()
                     for p in "${PART_ARR[@]}"; do
@@ -1206,10 +1354,14 @@ if [ "$MODE" = "pull" ]; then
                         sf_download_part "$REL_DIR" "$p" "$local_p"
                         PART_LOCAL_PATHS+=("$local_p")
                     done
-                    log "Reassembling ${#PART_LOCAL_PATHS[@]} chunks -> ${OUT_ZIP}..."
-                    cat "${PART_LOCAL_PATHS[@]}" > "${OUT_ZIP}.tmp"
-                    mv -f "${OUT_ZIP}.tmp" "$OUT_ZIP"
+                    log "Reassembling ${#PART_LOCAL_PATHS[@]} chunks -> ${DL_TARGET}..."
+                    cat "${PART_LOCAL_PATHS[@]}" > "${DL_TARGET}.tmp"
+                    mv -f "${DL_TARGET}.tmp" "$DL_TARGET"
                     rm -f -- "${PART_LOCAL_PATHS[@]}"
+                fi
+
+                if [ "$META_COMPRESSION" = "zstd" ]; then
+                    decompress_zst_to_zip "$DL_TARGET" "$OUT_ZIP" "$META_COMP_SHA256"
                 fi
 
                 if [ -n "$META_SHA256" ]; then
@@ -1228,7 +1380,7 @@ if [ "$MODE" = "pull" ]; then
             log "Looking up latest archived target_files for ${DEVICE} on PixelDrain..."
             if [ "$DRY_RUN" = "1" ]; then
                 echo "[dry-run] query https://pixeldrain.com/api/user/files for ${DEVICE} target_files"
-                echo "[dry-run] download .meta + parts -> reassemble -> verify sha256 -> ${PULL_DEST}/<filename>"
+                echo "[dry-run] download .meta + parts -> reassemble -> decompress zstd -> verify sha256 -> ${PULL_DEST}/<filename>"
                 exit 0
             fi
             PD_ENTRY="$(pd_find_latest_target_files "$DEVICE" || true)"
@@ -1244,6 +1396,9 @@ if [ "$MODE" = "pull" ]; then
                 curl -fSL "https://pixeldrain.com/api/file/${ENTRY_ID}?download" -o "$META_TMP"
                 META_FILENAME="$(grep '^filename=' "$META_TMP" | cut -d= -f2-)"
                 META_SHA256="$(grep '^sha256=' "$META_TMP" | cut -d= -f2-)"
+                META_COMPRESSION="$(grep '^compression=' "$META_TMP" | cut -d= -f2- || true)"
+                META_COMP_FILENAME="$(grep '^compressed_filename=' "$META_TMP" | cut -d= -f2- || true)"
+                META_COMP_SHA256="$(grep '^compressed_sha256=' "$META_TMP" | cut -d= -f2- || true)"
                 META_PARTS="$(grep '^parts=' "$META_TMP" | cut -d= -f2-)"
                 META_PART_IDS="$(grep '^part_ids=' "$META_TMP" | cut -d= -f2-)"
                 rm -f "$META_TMP"
@@ -1254,8 +1409,15 @@ if [ "$MODE" = "pull" ]; then
                 [ "${#PART_ARR[@]}" -eq "${#PART_ID_ARR[@]}" ] || die "Mismatched parts/part_ids in PixelDrain .meta manifest"
 
                 OUT_ZIP="${PULL_DEST}/${META_FILENAME}"
-                if [ "${#PART_ARR[@]}" -eq 1 ] && [ "${PART_ARR[0]}" = "$META_FILENAME" ]; then
-                    pd_download_part "${PART_ID_ARR[0]}" "$META_FILENAME" "$OUT_ZIP"
+                if [ "$META_COMPRESSION" = "zstd" ]; then
+                    DL_NAME="${META_COMP_FILENAME:-${META_FILENAME}.zst}"
+                    DL_TARGET="${PULL_DEST}/${DL_NAME}"
+                else
+                    DL_NAME="$META_FILENAME"
+                    DL_TARGET="$OUT_ZIP"
+                fi
+                if [ "${#PART_ARR[@]}" -eq 1 ] && [ "${PART_ARR[0]}" = "$DL_NAME" ]; then
+                    pd_download_part "${PART_ID_ARR[0]}" "$DL_NAME" "$DL_TARGET"
                 else
                     PART_LOCAL_PATHS=()
                     local_idx=0
@@ -1267,10 +1429,14 @@ if [ "$MODE" = "pull" ]; then
                         PART_LOCAL_PATHS+=("$local_p")
                         local_idx=$((local_idx + 1))
                     done
-                    log "Reassembling ${#PART_LOCAL_PATHS[@]} chunks -> ${OUT_ZIP}..."
-                    cat "${PART_LOCAL_PATHS[@]}" > "${OUT_ZIP}.tmp"
-                    mv -f "${OUT_ZIP}.tmp" "$OUT_ZIP"
+                    log "Reassembling ${#PART_LOCAL_PATHS[@]} chunks -> ${DL_TARGET}..."
+                    cat "${PART_LOCAL_PATHS[@]}" > "${DL_TARGET}.tmp"
+                    mv -f "${DL_TARGET}.tmp" "$DL_TARGET"
                     rm -f -- "${PART_LOCAL_PATHS[@]}"
+                fi
+
+                if [ "$META_COMPRESSION" = "zstd" ]; then
+                    decompress_zst_to_zip "$DL_TARGET" "$OUT_ZIP" "$META_COMP_SHA256"
                 fi
 
                 if [ -n "$META_SHA256" ]; then
@@ -1333,10 +1499,10 @@ if [ "$MODE" = "pull" ]; then
         ssh)
             REMOTE_TF_DIR="${RECASAOS_BASE}/target_files/${DEVICE}"
             if [ "$DRY_RUN" = "1" ]; then
-                echo "[dry-run] ssh ${RECASAOS_HOST} ls -1t ${REMOTE_TF_DIR}/*-target_files.zip | head -n 1"
+                echo "[dry-run] ssh ${RECASAOS_HOST} ls -1t ${REMOTE_TF_DIR}/*-target_files.zip* | head -n 1"
                 exit 0
             fi
-            LATEST_REMOTE="$(ssh "$RECASAOS_HOST" "ls -1t '${REMOTE_TF_DIR}'/*-target_files.zip 2>/dev/null | head -n 1" || true)"
+            LATEST_REMOTE="$(ssh "$RECASAOS_HOST" "ls -1t '${REMOTE_TF_DIR}'/*-target_files.zip '${REMOTE_TF_DIR}'/*-target_files.zip.zst 2>/dev/null | head -n 1" || true)"
             [ -n "$LATEST_REMOTE" ] || handle_missing_base "No target_files found in ${RECASAOS_HOST}:${REMOTE_TF_DIR}"
             rsync -ah --partial --info=progress2 "${RECASAOS_HOST}:${LATEST_REMOTE}" "${PULL_DEST}/"
             ;;
@@ -1349,6 +1515,12 @@ if [ "$MODE" = "pull" ]; then
             die "Unknown ARCHIVE_MODE: ${ARCHIVE_MODE}"
             ;;
     esac
+
+    # Decompress standalone .zip.zst archives returned by rclone-direct, gdrive-relay, ssh, or legacy single-file pulls
+    PULLED_ZST="$(find "$PULL_DEST" -maxdepth 1 -type f -name '*-target_files.zip.zst' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+    if [ -n "$PULLED_ZST" ]; then
+        decompress_zst_to_zip "$PULLED_ZST" "${PULLED_ZST%.zst}"
+    fi
 
     PULLED="$(find "$PULL_DEST" -maxdepth 1 -type f -name '*-target_files.zip' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
     [ -n "$PULLED" ] || die "Pull completed but no target_files.zip found in ${PULL_DEST}"
@@ -1539,9 +1711,14 @@ case "$ARCHIVE_MODE" in
         RCLONE_BIN="$(find_rclone)"
         if [ -n "$TARGET_ARCHIVE_FILE" ]; then
             DEST="${RCLONE_REMOTE}/to-proxmox/target_files/${DEVICE}/"
-            log "Uploading target_files to Google Drive relay -> ${DEST}"
+            mkdir -p "${LOCAL_BASE_DIR}/${DEVICE}"
+            TF_STAGE="$(mktemp -d "${LOCAL_BASE_DIR}/${DEVICE}/.tf_stage.XXXXXX")"
+            trap 'rm -rf "${TF_STAGE:-}"' EXIT
+            prepare_target_files_upload "$TARGET_ARCHIVE_FILE" "$TF_STAGE"
+            log "Uploading ${PREPARED_TF_NAME} to Google Drive relay -> ${DEST}"
             run_cmd "$RCLONE_BIN" copy --progress --drive-chunk-size "$RCLONE_CHUNK_SIZE" \
-                "$TARGET_ARCHIVE_FILE" "$DEST"
+                "$PREPARED_TF_PATH" "$DEST"
+            rm -rf "$TF_STAGE"
         fi
         OTA_DEST="${RCLONE_REMOTE}/to-proxmox/ota/${DEVICE}/"
         [ -n "$DELTA_ZIP" ] && run_cmd "$RCLONE_BIN" copy --progress --drive-chunk-size "$RCLONE_CHUNK_SIZE" "$DELTA_ZIP" "$OTA_DEST"
@@ -1555,9 +1732,14 @@ case "$ARCHIVE_MODE" in
         RCLONE_BIN="$(find_rclone)"
         if [ -n "$TARGET_ARCHIVE_FILE" ]; then
             DEST="${RCLONE_REMOTE}/target_files/${DEVICE}"
-            log "Uploading target_files -> ${DEST}/"
+            mkdir -p "${LOCAL_BASE_DIR}/${DEVICE}"
+            TF_STAGE="$(mktemp -d "${LOCAL_BASE_DIR}/${DEVICE}/.tf_stage.XXXXXX")"
+            trap 'rm -rf "${TF_STAGE:-}"' EXIT
+            prepare_target_files_upload "$TARGET_ARCHIVE_FILE" "$TF_STAGE"
+            log "Uploading ${PREPARED_TF_NAME} -> ${DEST}/"
             run_cmd "$RCLONE_BIN" copy --progress --drive-chunk-size "$RCLONE_CHUNK_SIZE" \
-                "$TARGET_ARCHIVE_FILE" "${DEST}/"
+                "$PREPARED_TF_PATH" "${DEST}/"
+            rm -rf "$TF_STAGE"
             if [ "$KEEP_BUILDS" -gt 0 ] && [ "$DRY_RUN" = "0" ]; then
                 log "Pruning old remote target_files in ${DEST} (keep newest ${KEEP_BUILDS})..."
                 "$RCLONE_BIN" lsf --format "tp" --files-only "${DEST}" 2>/dev/null \
@@ -1576,7 +1758,12 @@ case "$ARCHIVE_MODE" in
         REMOTE_OTA_DIR="${RECASAOS_BASE}/ota/${DEVICE}"
         run_cmd ssh "$RECASAOS_HOST" "mkdir -p '${REMOTE_TF_DIR}' '${REMOTE_OTA_DIR}'"
         if [ -n "$TARGET_ARCHIVE_FILE" ]; then
-            run_cmd rsync -ah --partial --info=progress2 "$TARGET_ARCHIVE_FILE" "${RECASAOS_HOST}:${REMOTE_TF_DIR}/"
+            mkdir -p "${LOCAL_BASE_DIR}/${DEVICE}"
+            TF_STAGE="$(mktemp -d "${LOCAL_BASE_DIR}/${DEVICE}/.tf_stage.XXXXXX")"
+            trap 'rm -rf "${TF_STAGE:-}"' EXIT
+            prepare_target_files_upload "$TARGET_ARCHIVE_FILE" "$TF_STAGE"
+            run_cmd rsync -ah --partial --info=progress2 "$PREPARED_TF_PATH" "${RECASAOS_HOST}:${REMOTE_TF_DIR}/"
+            rm -rf "$TF_STAGE"
         fi
         OTA_FILES=()
         [ "$ARCHIVE_FULL_REMOTE" = "1" ] && [ "$SKIP_FULL" = "0" ] && OTA_FILES+=("$FULL_ZIP")
