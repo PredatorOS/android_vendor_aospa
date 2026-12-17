@@ -72,7 +72,7 @@ Options:
   --publish-full-sf     Upload full zip to SourceForge FRS (disables PixelDrain unless --publish-full-pd is also passed)
   --pd-api-key <key>    Override PIXELDRAIN_API_KEY for this run
   --pd-bypass           Use https://cdn.pixeldrain.eu.cc/{id} in <device>.json instead of official API direct link
-  --zstd-level <N>      zstd compression level for target_files.zip (default: ZSTD_LEVEL or 6)
+  --zstd-level <N>      zstd compression level for target_files.zip (default: ZSTD_LEVEL or 9)
   --no-compress         Disable automatic zstd compression of target_files.zip
   --publish-ota-json    Auto-commit <device>.json to PredatorOS/OTA (right after delta if present, else after full)
   --publish-r2          Upload full + delta zips to Cloudflare R2 via rclone
@@ -109,7 +109,7 @@ KEEP_BUILDS=2
 # Always compress target_files.zip with multi-threaded zstd before uploading to remote archive
 # (shrinks ~11 GB target_files well below PixelDrain's 6 GB/day download throttle & 10 GB file cap).
 COMPRESS_TARGET_FILES=1
-ZSTD_LEVEL=6
+ZSTD_LEVEL=9
 
 # --- PixelDrain Settings (Default Full OTA + target_files + oversized Delta fallback) ---
 # Get your API key from https://pixeldrain.com/user/api_keys (inspired by Saikrishna1504/PixelDrain_Upload).
@@ -1034,7 +1034,7 @@ ARCHIVE_MODE="${ARCHIVE_MODE:-pixeldrain}"
 LOCAL_BASE_DIR="${LOCAL_BASE_DIR:-$HOME/predator/ota_base}"
 KEEP_BUILDS="${KEEP_BUILDS:-2}"
 COMPRESS_TARGET_FILES="${COMPRESS_TARGET_FILES:-1}"
-ZSTD_LEVEL="${ZSTD_LEVEL:-6}"
+ZSTD_LEVEL="${ZSTD_LEVEL:-9}"
 PUBLISH_FULL_SF="${PUBLISH_FULL_SF:-0}"
 SF_USER="${SF_USER:-}"
 SF_PROJECT="${SF_PROJECT:-predatoros}"
