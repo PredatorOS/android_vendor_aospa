@@ -7,28 +7,32 @@
 #   - Maintains a local hot cache (~/predator/ota_base/<device>/) via hardlink
 #     (0 extra disk space on same filesystem) so daily --delta builds never
 #     re-download target_files.
-#   - Default mode (ARCHIVE_MODE="sourceforge"):
-#       * Full OTA (4.8 GB)           -> SourceForge /files/<device>/
-#       * target_files.zip (any size) -> SourceForge /files/target_files/<device>/
-#         Automatically splits files > 9.5 GB into 4 GB chunks (.part00, .part01, ...)
-#         plus a SHA-256 .meta manifest so they stay safely below SourceForge's
-#         10 GB per-file mirror limit. --pull-base automatically downloads all
-#         chunks, reassembles, and verifies SHA-256!
+#   - Default mode (ARCHIVE_MODE="pixeldrain", PUBLISH_FULL_PD=1):
+#       * Uses PixelDrain's REST API (inspired by Saikrishna1504/PixelDrain_Upload)
+#         via curl + API key — no SFTP/rsync required.
+#       * Full OTA (<= 19.5 GB)       -> PixelDrain, automatically rewriting the
+#         Full OTA download URL in <device>.json before committing to PredatorOS/OTA.
+#       * target_files.zip (any size) -> PixelDrain (up to 20 GB/file free;
+#         automatically splits files > 19.5 GB into 4 GB chunks + SHA-256 .meta
+#         manifest; --pull-base pulls, reassembles, and verifies SHA-256).
 #       * Delta OTA (<= 1950 MiB)     -> GitHub Releases (PredatorOS/OTA)
-#         Automatically falls back to SourceForge /files/<device>/ if > 1950 MiB,
-#         matching gen_ota_json.py.
-#   - Also supports gdrive-relay, rclone-direct, ssh, and local archive modes.
+#         Automatically falls back to PixelDrain (or SourceForge if PUBLISH_FULL_SF=1)
+#         if > 1950 MiB, matching gen_ota_json.py.
+#   - Also supports sourceforge, gdrive-relay, rclone-direct, ssh, and local archive modes.
 
 set -euo pipefail
 
 CONFIG_FILE="${PREDATOR_PUBLISH_CONFIG:-$HOME/.predator-publish.env}"
 
-# Safe ceilings matching gen_ota_json.py & SourceForge FRS documentation:
+# Safe ceilings matching gen_ota_json.py, SourceForge FRS, & PixelDrain documentation:
 # - GitHub Releases hard limit is 2 GiB (2,147,483,648 B); use 1950 MiB margin.
 # - SourceForge mirror replication hard limit is 10 GB per file; split above 9.5 GB.
+# - PixelDrain free tier hard limit is 20 GB per file; split above 19.5 GB.
 GH_MAX_DELTA_BYTES="${GH_MAX_DELTA_BYTES:-$((1950 * 1024 * 1024))}"
 SF_MAX_FILE_BYTES="${SF_MAX_FILE_BYTES:-$((9500 * 1000 * 1000))}"
 SF_CHUNK_SIZE="${SF_CHUNK_SIZE:-4000M}"
+PD_MAX_FILE_BYTES="${PD_MAX_FILE_BYTES:-$((19500 * 1000 * 1000))}"
+PD_CHUNK_SIZE="${PD_CHUNK_SIZE:-4000M}"
 
 usage() {
     cat <<'EOF'
@@ -43,13 +47,16 @@ Usage:
   publish_ota.sh --pull-base <device> [dest_dir]
       Ensure the newest target_files.zip for <device> is ready locally for
       --delta builds (uses local hot cache if present; otherwise pulls from
-      SourceForge / configured archive backend, reassembles chunks, and
-      verifies SHA-256).
+      SourceForge / PixelDrain / configured archive backend, reassembles chunks,
+      and verifies SHA-256).
+
+  publish_ota.sh --pd-upload <file>
+      Upload any single file directly to PixelDrain (pdup-style) and print links.
 
 Options:
   --zip <path>          Specific full OTA zip (default: newest PredatorOS-*-<device>.zip)
   --dir <path>          Build root directory (default: current directory)
-  --mode <mode>         Override ARCHIVE_MODE: sourceforge | gdrive-relay | rclone-direct | ssh | local
+  --mode <mode>         Override ARCHIVE_MODE: pixeldrain | sourceforge | gdrive-relay | rclone-direct | ssh | local
   --keep <N>            Retention count per device for target_files (default: KEEP_BUILDS or 2)
   --skip-target         Do not archive target_files.zip
   --skip-full           Do not publish/archive full OTA zip
@@ -58,8 +65,11 @@ Options:
   --force-remote        With --pull-base, ignore local hot cache and pull from remote
   --print-path          With --pull-base, print only the resolved target_files.zip path to stdout
   --allow-missing       With --pull-base, exit 0 with empty output if no previous build exists yet
-  --publish-delta-gh    Upload delta zip to GitHub Releases (auto-fallback to SF if > 1950 MiB)
-  --publish-full-sf     Upload full zip to SourceForge FRS
+  --publish-delta-gh    Upload delta zip to GitHub Releases (auto-fallback to PixelDrain/SF if > 1950 MiB)
+  --publish-full-pd     Upload full zip to PixelDrain & update <device>.json URL (default; disables SF unless --publish-full-sf is also passed)
+  --publish-full-sf     Upload full zip to SourceForge FRS (disables PixelDrain unless --publish-full-pd is also passed)
+  --pd-api-key <key>    Override PIXELDRAIN_API_KEY for this run
+  --pd-bypass           Use https://cdn.pixeldrain.eu.cc/{id} in <device>.json instead of official API direct link
   --publish-ota-json    Auto-commit <device>.json to PredatorOS/OTA (right after delta if present, else after full)
   --publish-r2          Upload full + delta zips to Cloudflare R2 via rclone
   --dry-run             Print actions without transferring or deleting files
@@ -76,13 +86,15 @@ write_starter_config() {
 # PredatorOS Full-Automation OTA Publish Config (~/.predator-publish.env)
 
 # Archive backend for target_files:
-#   sourceforge   : (Default, Rp 0 unlimited, multi-maintainer) SourceForge /files/target_files/<device>/
-#                   Auto-splits > 9.5 GB into 4 GB chunks + SHA-256 manifest (.meta)
+#   pixeldrain    : (Default) PixelDrain REST API (no SFTP needed, up to 20 GB/file free;
+#                   auto-splits > 19.5 GB + SHA-256 .meta). Requires PIXELDRAIN_API_KEY.
+#   sourceforge   : SourceForge /files/target_files/<device>/ (Rp 0 unlimited, multi-maintainer;
+#                   auto-splits > 9.5 GB into 4 GB chunks + SHA-256 manifest)
 #   gdrive-relay  : Google Drive 15 GB relay -> Proxmox ReCasaOS 450 GB auto-drain
 #   rclone-direct : Store directly in Google One (100 GB+) or Cloudflare R2 via rclone
 #   ssh           : Direct rsync over SSH to ReCasaOS VM
 #   local         : Local hot cache only (no remote target_files backup)
-ARCHIVE_MODE="sourceforge"
+ARCHIVE_MODE="pixeldrain"
 
 # Local hot cache on this build server (hardlinks newest base -> 0 extra GB, 0s daily delta)
 LOCAL_BASE_DIR="$HOME/predator/ota_base"
@@ -90,9 +102,18 @@ LOCAL_BASE_DIR="$HOME/predator/ota_base"
 # Keep newest N archived target_files builds per device (0 = keep all)
 KEEP_BUILDS=2
 
-# --- SourceForge FRS Settings (Full OTA + target_files + oversized Delta fallback) ---
-# Add your SSH public key in SourceForge Account -> SSH Settings so rsync/sftp needs no password.
-PUBLISH_FULL_SF=1
+# --- PixelDrain Settings (Default Full OTA + target_files + oversized Delta fallback) ---
+# Get your API key from https://pixeldrain.com/user/api_keys (inspired by Saikrishna1504/PixelDrain_Upload).
+PUBLISH_FULL_PD=1
+PIXELDRAIN_API_KEY=""
+# Direct download URL template written into <device>.json (supports {id}):
+#   https://pixeldrain.com/api/file/{id}?download  (official direct download, supports Range/streaming)
+#   https://cdn.pixeldrain.eu.cc/{id}              (quota-bypass link from PixelDrain_Upload)
+PIXELDRAIN_URL_TEMPLATE="https://pixeldrain.com/api/file/{id}?download"
+
+# --- Optional: SourceForge FRS Settings (alternative to PixelDrain) ---
+# Set PUBLISH_FULL_SF=1, PUBLISH_FULL_PD=0, ARCHIVE_MODE="sourceforge", and add your SSH key in SF settings.
+PUBLISH_FULL_SF=0
 SF_USER=""
 SF_PROJECT="predatoros"
 
@@ -118,7 +139,7 @@ ARCHIVE_FULL_REMOTE=0
 EOF
     chmod 600 "$CONFIG_FILE"
     echo "Created config: $CONFIG_FILE"
-    echo "Edit SF_USER (your SourceForge username) in $CONFIG_FILE before running publish_ota.sh."
+    echo "Edit PIXELDRAIN_API_KEY (from https://pixeldrain.com/user/api_keys) in $CONFIG_FILE before running publish_ota.sh."
 }
 
 log() {
@@ -361,6 +382,332 @@ sf_download_part() {
     fi
 }
 
+pd_download_url() {
+    local file_id="$1"
+    local placeholder='{id}'
+    printf '%s' "${PIXELDRAIN_URL_TEMPLATE//"$placeholder"/$file_id}"
+}
+
+pd_url_encode() {
+    python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"
+}
+
+pd_parse_upload_id() {
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$1" | jq -r '.id // empty' 2>/dev/null || true
+    else
+        python3 -c 'import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+    val = data.get("id")
+    print(val if val else "")
+except Exception:
+    pass' <<< "$1"
+    fi
+}
+
+pd_upload_file() {
+    local local_file="$1"
+    local remote_name="${2:-$(basename "$local_file")}"
+    [ -n "$PIXELDRAIN_API_KEY" ] || die "PIXELDRAIN_API_KEY is empty; get your API key from https://pixeldrain.com/user/api_keys and set PIXELDRAIN_API_KEY in $CONFIG_FILE"
+    [ -f "$local_file" ] || die "File not found: ${local_file}"
+
+    LAST_PD_FILE_ID=""
+    LAST_PD_DOWNLOAD_URL=""
+
+    local encoded_name
+    encoded_name="$(pd_url_encode "$remote_name")"
+    local upload_url="https://pixeldrain.com/api/file/${encoded_name}"
+
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[dry-run] curl -T ${local_file} -u :*** ${upload_url} --progress-bar"
+        LAST_PD_FILE_ID="DRYRUN_ID"
+        LAST_PD_DOWNLOAD_URL="$(pd_download_url "$LAST_PD_FILE_ID")"
+        return 0
+    fi
+
+    local sz
+    sz="$(file_size_bytes "$local_file")"
+    if [ "$PD_MAX_FILE_BYTES" -gt 0 ] && [ "$sz" -gt "$PD_MAX_FILE_BYTES" ]; then
+        die "${remote_name} is ${sz} bytes (> PixelDrain ceiling ${PD_MAX_FILE_BYTES} B; raise PD_MAX_FILE_BYTES if on a paid plan)."
+    fi
+
+    log "Uploading ${remote_name} ($(du -h "$local_file" | cut -f1)) -> PixelDrain..."
+    local response
+    response="$(curl -T "$local_file" -u ":${PIXELDRAIN_API_KEY}" "$upload_url" --progress-bar)" \
+        || die "curl failed uploading ${remote_name} to PixelDrain"
+
+    local file_id
+    file_id="$(pd_parse_upload_id "$response")"
+    if [ -z "$file_id" ] || [ "$file_id" = "null" ]; then
+        die "PixelDrain upload failed for ${remote_name}: ${response}"
+    fi
+
+    LAST_PD_FILE_ID="$file_id"
+    LAST_PD_DOWNLOAD_URL="$(pd_download_url "$file_id")"
+
+    log "File uploaded successfully (${remote_name}):"
+    echo "  Original link           : https://pixeldrain.com/u/${file_id}"
+    echo "  Direct download link    : https://pixeldrain.com/api/file/${file_id}?download"
+    echo "  Pd quota bypassed link  : https://cdn.pixeldrain.eu.cc/${file_id}"
+}
+
+pd_download_part() {
+    local file_id="$1"
+    local filename="$2"
+    local dest_path="$3"
+    local primary_url
+    primary_url="$(pd_download_url "$file_id")"
+    local official_url="https://pixeldrain.com/api/file/${file_id}?download"
+    local auth_args=()
+    if [ -n "$PIXELDRAIN_API_KEY" ]; then
+        auth_args=(-u ":${PIXELDRAIN_API_KEY}")
+    fi
+    log "Downloading ${filename} (${file_id}) from PixelDrain..."
+    if [[ "$primary_url" == https://pixeldrain.com/* ]]; then
+        curl -fSL -C - "${auth_args[@]}" "$primary_url" -o "$dest_path" \
+            || die "Failed to download ${primary_url}"
+    else
+        if ! curl -fSL -C - "$primary_url" -o "$dest_path"; then
+            warn "Primary PixelDrain URL failed for ${filename}; retrying official endpoint..."
+            curl -fSL -C - "${auth_args[@]}" "$official_url" -o "$dest_path" \
+                || die "Failed to download ${official_url}"
+        fi
+    fi
+}
+
+pd_list_user_files() {
+    [ -n "$PIXELDRAIN_API_KEY" ] || die "PIXELDRAIN_API_KEY is empty; set PIXELDRAIN_API_KEY in $CONFIG_FILE"
+    curl -fsS -u ":${PIXELDRAIN_API_KEY}" "https://pixeldrain.com/api/user/files"
+}
+
+pd_find_latest_target_files() {
+    local device="$1"
+    local files_json
+    files_json="$(pd_list_user_files)" || return 0
+    python3 -c '
+import json, sys
+
+device = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+
+files = data.get("files") if isinstance(data, dict) else []
+if not isinstance(files, list):
+    sys.exit(0)
+
+meta_suffixes = (
+    f"-{device}-target_files.zip.meta",
+    f"-{device}-signed-target_files.zip.meta",
+)
+single_suffixes = (
+    f"-{device}-target_files.zip",
+    f"-{device}-signed-target_files.zip",
+)
+
+metas = []
+singles = []
+for f in files:
+    if not isinstance(f, dict):
+        continue
+    name = (f.get("name") or "").strip()
+    fid = (f.get("id") or "").strip()
+    ts = (f.get("date_upload") or "").strip()
+    if not name or not fid:
+        continue
+    if name.endswith(meta_suffixes):
+        metas.append((ts, name, fid))
+    elif name.endswith(single_suffixes):
+        singles.append((ts, name, fid))
+
+if metas:
+    metas.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    _, name, fid = metas[0]
+    print(f"meta\t{name}\t{fid}")
+elif singles:
+    singles.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    _, name, fid = singles[0]
+    print(f"single\t{name}\t{fid}")
+' "$device" <<< "$files_json"
+}
+
+pd_upload_target_files() {
+    local tf_file="$1"
+    local tf_name
+    tf_name="$(basename "$tf_file")"
+    local tf_size
+    tf_size="$(file_size_bytes "$tf_file")"
+
+    if [ "$DRY_RUN" = "1" ]; then
+        if [ "$PD_MAX_FILE_BYTES" -gt 0 ] && [ "$tf_size" -gt "$PD_MAX_FILE_BYTES" ]; then
+            log "${tf_name} ($(du -h "$tf_file" | cut -f1)) > PixelDrain ceiling -> would split into ${PD_CHUNK_SIZE} parts"
+            echo "[dry-run] split -b ${PD_CHUNK_SIZE} -d -a 2 ${tf_file} <stage>/${tf_name}.part"
+            echo "[dry-run] curl -T <stage>/${tf_name}.part* -u :*** https://pixeldrain.com/api/file/<part> --progress-bar"
+        else
+            pd_upload_file "$tf_file" "$tf_name"
+        fi
+        echo "[dry-run] curl -T <stage>/${tf_name}.meta -u :*** https://pixeldrain.com/api/file/${tf_name}.meta --progress-bar"
+        return 0
+    fi
+
+    mkdir -p "${LOCAL_BASE_DIR}/${DEVICE}"
+    local tmp_stage
+    tmp_stage="$(mktemp -d "${LOCAL_BASE_DIR}/${DEVICE}/.pd_stage.XXXXXX")"
+    trap 'rm -rf "$tmp_stage"' RETURN
+
+    log "Computing SHA-256 for ${tf_name}..."
+    local tf_sha
+    tf_sha="$(sha256sum "$tf_file" | awk '{print $1}')"
+
+    local part_names=()
+    local part_ids=()
+    if [ "$PD_MAX_FILE_BYTES" -gt 0 ] && [ "$tf_size" -gt "$PD_MAX_FILE_BYTES" ]; then
+        log "${tf_name} ($(du -h "$tf_file" | cut -f1)) > PixelDrain ceiling -> splitting into ${PD_CHUNK_SIZE} parts..."
+        split -b "$PD_CHUNK_SIZE" -d -a 2 -- "$tf_file" "${tmp_stage}/${tf_name}.part"
+        local part p_name
+        for part in "${tmp_stage}/${tf_name}".part*; do
+            p_name="$(basename "$part")"
+            pd_upload_file "$part" "$p_name"
+            part_names+=("$p_name")
+            part_ids+=("$LAST_PD_FILE_ID")
+            rm -f -- "$part"
+        done
+    else
+        pd_upload_file "$tf_file" "$tf_name"
+        part_names=("$tf_name")
+        part_ids=("$LAST_PD_FILE_ID")
+    fi
+
+    local meta_file="${tmp_stage}/${tf_name}.meta"
+    {
+        echo "device=${DEVICE}"
+        echo "filename=${tf_name}"
+        echo "sha256=${tf_sha}"
+        echo "size=${tf_size}"
+        echo "parts=${part_names[*]}"
+        echo "part_ids=${part_ids[*]}"
+    } > "$meta_file"
+
+    log "Uploading manifest ${tf_name}.meta -> PixelDrain..."
+    pd_upload_file "$meta_file" "${tf_name}.meta"
+}
+
+pd_prune_target_files() {
+    [ "$KEEP_BUILDS" -gt 0 ] || return 0
+    [ -n "$PIXELDRAIN_API_KEY" ] || return 0
+    log "Enforcing retention on PixelDrain for ${DEVICE} (keep newest ${KEEP_BUILDS})..."
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[dry-run] query https://pixeldrain.com/api/user/files and DELETE builds older than ${KEEP_BUILDS} for ${DEVICE}"
+        return 0
+    fi
+    local files_json
+    files_json="$(pd_list_user_files)" || {
+        warn "Failed to query PixelDrain user files for retention pruning."
+        return 0
+    }
+    local to_delete
+    to_delete="$(python3 -c '
+import json, sys
+
+device = sys.argv[1]
+keep_builds = int(sys.argv[2])
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+
+files = data.get("files") if isinstance(data, dict) else []
+if not isinstance(files, list):
+    sys.exit(0)
+
+meta_suffixes = (
+    f"-{device}-target_files.zip.meta",
+    f"-{device}-signed-target_files.zip.meta",
+)
+metas = [
+    f for f in files
+    if isinstance(f, dict) and (f.get("name") or "").endswith(meta_suffixes) and f.get("id")
+]
+metas.sort(key=lambda f: (f.get("date_upload") or "", f.get("name") or ""), reverse=True)
+
+kept = metas[:keep_builds]
+kept_prefixes = {m["name"].removesuffix(".meta") for m in kept}
+prune_ids = []
+seen = set()
+
+for old_meta in metas[keep_builds:]:
+    mid = old_meta["id"]
+    mname = old_meta["name"]
+    if mid not in seen:
+        seen.add(mid)
+        prune_ids.append((mid, mname))
+    prefix = mname.removesuffix(".meta")
+    if prefix in kept_prefixes:
+        continue
+    for f in files:
+        if not isinstance(f, dict):
+            continue
+        fid = f.get("id") or ""
+        fname = f.get("name") or ""
+        if not fid or fid in seen:
+            continue
+        if fname == prefix or fname.startswith(prefix + ".part"):
+            seen.add(fid)
+            prune_ids.append((fid, fname))
+
+for fid, fname in prune_ids:
+    print(f"{fid}\t{fname}")
+' "$DEVICE" "$KEEP_BUILDS" <<< "$files_json")"
+    if [ -n "$to_delete" ]; then
+        local fid fname
+        while IFS=$'\t' read -r fid fname; do
+            [ -n "$fid" ] || continue
+            echo "  pruning ${fname} (${fid})"
+            curl -fsS -X DELETE -u ":${PIXELDRAIN_API_KEY}" \
+                "https://pixeldrain.com/api/file/${fid}" >/dev/null 2>&1 || true
+        done <<< "$to_delete"
+    fi
+}
+
+update_ota_json_url() {
+    local ota_json_file="$1"
+    local target_filename="$2"
+    local new_url="$3"
+    [ -n "$ota_json_file" ] && [ -f "$ota_json_file" ] || return 0
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[dry-run] update url for ${target_filename} in ${ota_json_file} -> ${new_url}"
+        return 0
+    fi
+    python3 - "$ota_json_file" "$target_filename" "$new_url" <<'PY'
+import json, sys
+
+path, filename, new_url = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+updated = 0
+entries = data if isinstance(data, list) else [data]
+for entry in entries:
+    if not isinstance(entry, dict):
+        continue
+    if entry.get("filename") == filename and "url" in entry:
+        entry["url"] = new_url
+        updated += 1
+    for item in entry.get("files") or []:
+        if isinstance(item, dict) and item.get("filename") == filename:
+            item["url"] = new_url
+            updated += 1
+
+if updated:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+PY
+    log "Updated $(basename "$ota_json_file") URL for ${target_filename} -> ${new_url}"
+}
+
 gh_publish_ota_json() {
     local ota_json_file="$1"
     [ -f "$ota_json_file" ] || {
@@ -558,12 +905,17 @@ if [ -f "$CONFIG_FILE" ]; then
     source "$CONFIG_FILE"
 fi
 
-ARCHIVE_MODE="${ARCHIVE_MODE:-sourceforge}"
+ARCHIVE_MODE="${ARCHIVE_MODE:-pixeldrain}"
 LOCAL_BASE_DIR="${LOCAL_BASE_DIR:-$HOME/predator/ota_base}"
 KEEP_BUILDS="${KEEP_BUILDS:-2}"
-PUBLISH_FULL_SF="${PUBLISH_FULL_SF:-1}"
+PUBLISH_FULL_SF="${PUBLISH_FULL_SF:-0}"
 SF_USER="${SF_USER:-}"
 SF_PROJECT="${SF_PROJECT:-predatoros}"
+PUBLISH_FULL_PD="${PUBLISH_FULL_PD:-1}"
+PIXELDRAIN_API_KEY="${PIXELDRAIN_API_KEY:-}"
+if [ -z "${PIXELDRAIN_URL_TEMPLATE:-}" ]; then
+    PIXELDRAIN_URL_TEMPLATE='https://pixeldrain.com/api/file/{id}?download'
+fi
 PUBLISH_DELTA_GH="${PUBLISH_DELTA_GH:-1}"
 PUBLISH_OTA_JSON="${PUBLISH_OTA_JSON:-1}"
 ARCHIVE_OTA_HISTORY="${ARCHIVE_OTA_HISTORY:-1}"
@@ -583,6 +935,11 @@ ARCHIVE_FULL_REMOTE="${ARCHIVE_FULL_REMOTE:-0}"
 
 BUILD_DIR="."
 FULL_ZIP=""
+PD_UPLOAD_FILE=""
+EXPLICIT_SF=0
+EXPLICIT_PD=0
+LAST_PD_FILE_ID=""
+LAST_PD_DOWNLOAD_URL=""
 SKIP_TARGET=0
 SKIP_FULL=0
 SKIP_DELTA=0
@@ -641,6 +998,13 @@ while [ $# -gt 0 ]; do
                 shift
             fi
             ;;
+        --pd-upload)
+            MODE="pd-upload"
+            shift
+            [ $# -gt 0 ] || die "--pd-upload requires <file>"
+            PD_UPLOAD_FILE="$1"
+            shift
+            ;;
         --zip)
             shift
             [ $# -gt 0 ] || die "--zip requires a file path"
@@ -655,7 +1019,7 @@ while [ $# -gt 0 ]; do
             ;;
         --mode)
             shift
-            [ $# -gt 0 ] || die "--mode requires sourceforge|gdrive-relay|rclone-direct|ssh|local"
+            [ $# -gt 0 ] || die "--mode requires sourceforge|pixeldrain|gdrive-relay|rclone-direct|ssh|local"
             ARCHIVE_MODE="$1"
             shift
             ;;
@@ -699,6 +1063,28 @@ while [ $# -gt 0 ]; do
             ;;
         --publish-full-sf)
             PUBLISH_FULL_SF=1
+            EXPLICIT_SF=1
+            if [ "$EXPLICIT_PD" = "0" ]; then
+                PUBLISH_FULL_PD=0
+            fi
+            shift
+            ;;
+        --publish-full-pd)
+            PUBLISH_FULL_PD=1
+            EXPLICIT_PD=1
+            if [ "$EXPLICIT_SF" = "0" ]; then
+                PUBLISH_FULL_SF=0
+            fi
+            shift
+            ;;
+        --pd-api-key)
+            shift
+            [ $# -gt 0 ] || die "--pd-api-key requires an API key"
+            PIXELDRAIN_API_KEY="$1"
+            shift
+            ;;
+        --pd-bypass)
+            PIXELDRAIN_URL_TEMPLATE="https://cdn.pixeldrain.eu.cc/{id}"
             shift
             ;;
         --publish-ota-json)
@@ -734,6 +1120,12 @@ done
 
 if [ "$MODE" = "init" ]; then
     write_starter_config
+    exit 0
+fi
+
+if [ "$MODE" = "pd-upload" ]; then
+    [ -f "$PD_UPLOAD_FILE" ] || die "File not found: ${PD_UPLOAD_FILE}"
+    pd_upload_file "$(realpath "$PD_UPLOAD_FILE")"
     exit 0
 fi
 
@@ -829,6 +1221,69 @@ if [ "$MODE" = "pull" ]; then
                     fi
                     log "SHA-256 verified OK!"
                 fi
+            fi
+            ;;
+
+        pixeldrain)
+            log "Looking up latest archived target_files for ${DEVICE} on PixelDrain..."
+            if [ "$DRY_RUN" = "1" ]; then
+                echo "[dry-run] query https://pixeldrain.com/api/user/files for ${DEVICE} target_files"
+                echo "[dry-run] download .meta + parts -> reassemble -> verify sha256 -> ${PULL_DEST}/<filename>"
+                exit 0
+            fi
+            PD_ENTRY="$(pd_find_latest_target_files "$DEVICE" || true)"
+            [ -n "$PD_ENTRY" ] || handle_missing_base "No target_files found in PixelDrain account for ${DEVICE}."
+
+            ENTRY_KIND="$(printf '%s' "$PD_ENTRY" | cut -f1)"
+            ENTRY_NAME="$(printf '%s' "$PD_ENTRY" | cut -f2)"
+            ENTRY_ID="$(printf '%s' "$PD_ENTRY" | cut -f3)"
+            META_TMP="${PULL_DEST}/.latest.meta"
+            rm -f "$META_TMP"
+
+            if [ "$ENTRY_KIND" = "meta" ]; then
+                curl -fSL "https://pixeldrain.com/api/file/${ENTRY_ID}?download" -o "$META_TMP"
+                META_FILENAME="$(grep '^filename=' "$META_TMP" | cut -d= -f2-)"
+                META_SHA256="$(grep '^sha256=' "$META_TMP" | cut -d= -f2-)"
+                META_PARTS="$(grep '^parts=' "$META_TMP" | cut -d= -f2-)"
+                META_PART_IDS="$(grep '^part_ids=' "$META_TMP" | cut -d= -f2-)"
+                rm -f "$META_TMP"
+                [ -n "$META_FILENAME" ] && [ -n "$META_PARTS" ] && [ -n "$META_PART_IDS" ] || die "Malformed PixelDrain .meta manifest"
+
+                read -r -a PART_ARR <<< "$META_PARTS"
+                read -r -a PART_ID_ARR <<< "$META_PART_IDS"
+                [ "${#PART_ARR[@]}" -eq "${#PART_ID_ARR[@]}" ] || die "Mismatched parts/part_ids in PixelDrain .meta manifest"
+
+                OUT_ZIP="${PULL_DEST}/${META_FILENAME}"
+                if [ "${#PART_ARR[@]}" -eq 1 ] && [ "${PART_ARR[0]}" = "$META_FILENAME" ]; then
+                    pd_download_part "${PART_ID_ARR[0]}" "$META_FILENAME" "$OUT_ZIP"
+                else
+                    PART_LOCAL_PATHS=()
+                    local_idx=0
+                    while [ "$local_idx" -lt "${#PART_ARR[@]}" ]; do
+                        p="${PART_ARR[$local_idx]}"
+                        pid="${PART_ID_ARR[$local_idx]}"
+                        local_p="${PULL_DEST}/${p}"
+                        pd_download_part "$pid" "$p" "$local_p"
+                        PART_LOCAL_PATHS+=("$local_p")
+                        local_idx=$((local_idx + 1))
+                    done
+                    log "Reassembling ${#PART_LOCAL_PATHS[@]} chunks -> ${OUT_ZIP}..."
+                    cat "${PART_LOCAL_PATHS[@]}" > "${OUT_ZIP}.tmp"
+                    mv -f "${OUT_ZIP}.tmp" "$OUT_ZIP"
+                    rm -f -- "${PART_LOCAL_PATHS[@]}"
+                fi
+
+                if [ -n "$META_SHA256" ]; then
+                    log "Verifying SHA-256 of ${META_FILENAME}..."
+                    ACTUAL_SHA="$(sha256sum "$OUT_ZIP" | awk '{print $1}')"
+                    if [ "$ACTUAL_SHA" != "$META_SHA256" ]; then
+                        rm -f "$OUT_ZIP"
+                        die "SHA-256 mismatch! Expected ${META_SHA256}, got ${ACTUAL_SHA}"
+                    fi
+                    log "SHA-256 verified OK!"
+                fi
+            else
+                pd_download_part "$ENTRY_ID" "$ENTRY_NAME" "${PULL_DEST}/${ENTRY_NAME}"
             fi
             ;;
 
@@ -969,10 +1424,11 @@ publish_ota_json_once() {
     fi
 }
 
-# 2. Publish Delta OTA first (small & fast -> GitHub Releases if <= 1950 MiB, SF fallback if larger)
+# 2. Publish Delta OTA first (small & fast -> GitHub Releases if <= 1950 MiB, SF/PixelDrain fallback if larger)
 DELTA_PUBLISHED=0
 if [ "$SKIP_DELTA" = "0" ] && [ -n "$DELTA_ZIP" ]; then
     DELTA_BYTES="$(file_size_bytes "$DELTA_ZIP")"
+    DELTA_NAME="$(basename "$DELTA_ZIP")"
     if [ "$PUBLISH_DELTA_GH" = "1" ]; then
         if [ "$DELTA_BYTES" -le "$GH_MAX_DELTA_BYTES" ]; then
             command -v gh >/dev/null 2>&1 || die "gh CLI not found; install GitHub CLI to publish delta to GitHub Releases"
@@ -990,14 +1446,34 @@ if [ "$SKIP_DELTA" = "0" ] && [ -n "$DELTA_ZIP" ]; then
             DELTA_PUBLISHED=1
         else
             warn "Delta OTA ($(du -h "$DELTA_ZIP" | cut -f1), ${DELTA_BYTES} B) exceeds GitHub 2 GiB limit!"
-            warn "Automatically falling back to SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
+            if [ "$PUBLISH_FULL_SF" = "1" ]; then
+                warn "Automatically falling back to SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
+                sf_upload_raw "$DELTA_ZIP" "${DEVICE}"
+                DELTA_PUBLISHED=1
+            fi
+            if [ "$PUBLISH_FULL_PD" = "1" ]; then
+                warn "Automatically falling back to PixelDrain..."
+                pd_upload_file "$DELTA_ZIP" "$DELTA_NAME"
+                if [ "$PUBLISH_FULL_SF" = "0" ]; then
+                    update_ota_json_url "$OTA_JSON" "$DELTA_NAME" "$LAST_PD_DOWNLOAD_URL"
+                fi
+                DELTA_PUBLISHED=1
+            fi
+        fi
+    else
+        if [ "$PUBLISH_FULL_SF" = "1" ]; then
+            log "Publishing delta OTA -> SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
             sf_upload_raw "$DELTA_ZIP" "${DEVICE}"
             DELTA_PUBLISHED=1
         fi
-    elif [ "$PUBLISH_FULL_SF" = "1" ]; then
-        log "Publishing delta OTA -> SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
-        sf_upload_raw "$DELTA_ZIP" "${DEVICE}"
-        DELTA_PUBLISHED=1
+        if [ "$PUBLISH_FULL_PD" = "1" ]; then
+            log "Publishing delta OTA -> PixelDrain..."
+            pd_upload_file "$DELTA_ZIP" "$DELTA_NAME"
+            if [ "$PUBLISH_FULL_SF" = "0" ]; then
+                update_ota_json_url "$OTA_JSON" "$DELTA_NAME" "$LAST_PD_DOWNLOAD_URL"
+            fi
+            DELTA_PUBLISHED=1
+        fi
     fi
 
     if [ "$PUBLISH_R2" = "1" ]; then
@@ -1009,8 +1485,13 @@ if [ "$SKIP_DELTA" = "0" ] && [ -n "$DELTA_ZIP" ]; then
     fi
 fi
 
-# 3. Auto-commit <device>.json immediately once Delta OTA is live (or when Full upload is skipped)
-if [ "$DELTA_PUBLISHED" = "1" ] || [ "$SKIP_FULL" = "1" ]; then
+# 3. Auto-commit <device>.json immediately once Delta OTA is live (or when Full upload is skipped),
+#    unless Full OTA is hosted on PixelDrain (whose URL is only known after Full upload finishes).
+PD_CONTROLS_FULL_URL=0
+if [ "$SKIP_FULL" = "0" ] && [ "$PUBLISH_FULL_PD" = "1" ] && [ "$PUBLISH_FULL_SF" = "0" ]; then
+    PD_CONTROLS_FULL_URL=1
+fi
+if [ "$SKIP_FULL" = "1" ] || { [ "$DELTA_PUBLISHED" = "1" ] && [ "$PD_CONTROLS_FULL_URL" = "0" ]; }; then
     publish_ota_json_once
 fi
 
@@ -1020,6 +1501,13 @@ if [ "$SKIP_FULL" = "0" ]; then
         log "Publishing full OTA -> SourceForge (${SF_PROJECT}/files/${DEVICE}/)..."
         sf_upload_raw "$FULL_ZIP" "${DEVICE}"
     fi
+    if [ "$PUBLISH_FULL_PD" = "1" ]; then
+        log "Publishing full OTA -> PixelDrain..."
+        pd_upload_file "$FULL_ZIP" "$BASE_NAME"
+        if [ "$PUBLISH_FULL_SF" = "0" ]; then
+            update_ota_json_url "$OTA_JSON" "$BASE_NAME" "$LAST_PD_DOWNLOAD_URL"
+        fi
+    fi
     if [ "$PUBLISH_R2" = "1" ]; then
         RCLONE_BIN="$(find_rclone)"
         [ -n "$R2_REMOTE" ] || die "R2_REMOTE is empty; set R2_REMOTE in $CONFIG_FILE"
@@ -1028,7 +1516,7 @@ if [ "$SKIP_FULL" = "0" ]; then
     fi
 fi
 
-# For full-only builds (no delta published), commit <device>.json right after Full OTA finishes
+# For full-only builds or PixelDrain-hosted full builds, commit <device>.json right after Full OTA finishes
 publish_ota_json_once
 
 # 5. Archive target_files to configured backend last (largest upload, not needed by Updater)
@@ -1037,6 +1525,13 @@ case "$ARCHIVE_MODE" in
         if [ -n "$TARGET_ARCHIVE_FILE" ]; then
             sf_upload_target_files "$TARGET_ARCHIVE_FILE"
             sf_prune_target_files
+        fi
+        ;;
+
+    pixeldrain)
+        if [ -n "$TARGET_ARCHIVE_FILE" ]; then
+            pd_upload_target_files "$TARGET_ARCHIVE_FILE"
+            pd_prune_target_files
         fi
         ;;
 
