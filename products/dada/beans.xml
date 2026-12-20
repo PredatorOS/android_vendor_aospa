@@ -1,0 +1,41 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!--
+     SPDX-FileCopyrightText: Paranoid Android
+     SPDX-License-Identifier: Apache-2.0
+-->
+<manifest>
+  <include name="../platforms/sun.xml" />
+
+  <!-- Re-declare device/qcom/kernelscripts without the kernel_definitions.mk linkfile so inline kernel.mk is used -->
+  <project path="device/qcom/kernelscripts" name="AOSPA/android_kernel_build" remote="aospa" />
+
+  <!-- PredatorOS lineage compat shims (libtinyxml2-v34/v36, libaudioroute-v34, libui-v34, libaudioutils_shim, libprocessgroup_shim, etc.) -->
+  <project path="hardware/lineage/compat" name="PredatorOS/hardware_lineage_compat" remote="predator" revision="celerity" />
+
+  <!-- LineageOS QTI vibrator HAL with qti_vibrator effect_lib & use_effect_stream support -->
+  <project path="vendor/qcom/opensource/vibrator" name="LineageOS/android_vendor_qcom_opensource_vibrator" remote="github" revision="lineage-24.0" />
+
+  <!-- Trimmed UDFPS resources (UdfpsIcons + UdfpsAnimations only; upstream vendor_addons collides with vendor/aospa sdk & overlays) -->
+  <project path="vendor/udfps-resources" name="FPA-Development/android_vendor_addons" remote="github" revision="celerity" />
+
+  <!-- Device Dependencies -->
+  <project path="device/xiaomi/dada" name="FPA-Development/android_device_xiaomi_dada" remote="github" revision="celerity" />
+  <project path="hardware/xiaomi" name="FPA-Development/android_hardware_xiaomi" remote="github" revision="celerity" />
+  <project path="kernel/xiaomi/sm8750" name="FPA-Development/android_kernel_xiaomi_sm8750" remote="github" revision="lineage-24.0" />
+  <project path="kernel/xiaomi/sm8750-devicetrees" name="FPA-Development/android_kernel_xiaomi_sm8750-devicetrees" remote="github" revision="lineage-24.0" />
+  <project path="kernel/xiaomi/sm8750-modules" name="FPA-Development/android_kernel_xiaomi_sm8750-modules" remote="github" revision="lineage-24.0" />
+
+  <!-- Re-extract vendor/xiaomi/dada with device/xiaomi/dada/extract-files.py,
+       or uncomment below once pushed to your vendor repository:
+  <project path="vendor/xiaomi/dada" name="FPA-Development/proprietary_vendor_xiaomi_dada" remote="github" revision="celerity" />
+  -->
+
+  <!-- Inline kernel build tools -->
+  <project path="prebuilts/kernel-build-tools" name="kernel/prebuilts/build-tools" remote="aosp" revision="main" clone-depth="1" />
+  <project path="lineage/scripts" name="LineageOS/scripts" remote="github" revision="main" clone-depth="1" />
+  <project path="prebuilts/tools-lineage" name="LineageOS/android_prebuilts_tools-lineage" remote="github" revision="lineage-24.0" clone-depth="1" />
+
+  <!-- Extras -->
+  <project path="packages/apps/LunarisDolby" name="FPA-Development/packages_apps_LunarisDolby" remote="github" revision="celerity" />
+  <project path="packages/apps/SMGTools" name="FPA-Development/packages_apps_SMGTools" remote="github" revision="celerity" />
+</manifest>

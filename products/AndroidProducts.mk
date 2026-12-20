@@ -11,6 +11,7 @@ PRODUCT_MAKEFILES += \
     $(LOCAL_DIR)/bitra/aospa_bitra.mk \
     $(LOCAL_DIR)/bladerunner/aospa_bladerunner.mk \
     $(LOCAL_DIR)/caihong/aospa_caihong.mk \
+    $(LOCAL_DIR)/dada/aospa_dada.mk \
     $(LOCAL_DIR)/davinci/aospa_davinci.mk \
     $(LOCAL_DIR)/dodge/aospa_dodge.mk \
     $(LOCAL_DIR)/dubai/aospa_dubai.mk \
@@ -49,6 +50,7 @@ COMMON_LUNCH_CHOICES += \
     aospa_bitra-userdebug \
     aospa_bladerunner-userdebug \
     aospa_caihong-userdebug \
+    aospa_dada-userdebug \
     aospa_davinci-userdebug \
     aospa_dodge-userdebug \
     aospa_dubai-userdebug \
