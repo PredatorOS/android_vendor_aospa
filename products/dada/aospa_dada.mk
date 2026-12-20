@@ -15,6 +15,9 @@ $(call inherit-product, device/xiaomi/dada/device.mk)
 # Inherit from the AOSPA configuration.
 $(call inherit-product, vendor/aospa/target/product/aospa-target.mk)
 
+# Inherit from the MiuiCamera setup if present.
+$(call inherit-product-if-exists, device/xiaomi/dada-miuicamera/device.mk)
+
 PRODUCT_BRAND := Xiaomi
 PRODUCT_DEVICE := dada
 PRODUCT_MANUFACTURER := Xiaomi
